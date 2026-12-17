@@ -81,7 +81,7 @@ def root():
 def make_manifest(addon_id: str, name: str, description: str):
   return {
       "id": addon_id,
-      "version": "2.0.0",
+      "version": "2.0.1",
       "name": name,
       "description": description,
       "resources": ["stream"],
@@ -469,7 +469,10 @@ async def fetch_hackstore_is_streams(
   else:
     path_pattern = r"https://hackstore\.is/(?:series|animes)/[a-zA-Z0-9\-]+/?"
 
-  for q in queries[:5]:
+  # Priorizamos el título original en inglés primero para hackstore.is
+  search_queries = [title] + [q for q in queries if q != title]
+
+  for q in search_queries[:5]:
     try:
       r = await client.get(
           f"{base_url}/",
@@ -499,7 +502,12 @@ async def fetch_hackstore_is_streams(
       hits = sum(1 for w in slug_words if w in url_lower)
       has_year = bool(year and year in url_lower)
 
-      if hits == len(slug_words) or (has_year and hits >= 1):
+      if content_type == "movie" and year:
+        if has_year and hits >= 1:
+          seen_urls.add(clean_url)
+          score = (1 if has_year else 0, hits)
+          scored_candidates.append((score, clean_url))
+      elif hits == len(slug_words) or (has_year and hits >= 1):
         seen_urls.add(clean_url)
         score = (1 if has_year else 0, hits)
         scored_candidates.append((score, clean_url))
