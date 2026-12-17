@@ -130,7 +130,7 @@ def root():
 def make_manifest(addon_id: str, name: str, description: str):
   return {
       "id": addon_id,
-      "version": "2.9.0",
+      "version": "2.9.1",
       "name": name,
       "description": description,
       "resources": ["stream"],
@@ -791,7 +791,11 @@ async def fetch_hackstore_is_streams(
 # ---------------- EXTRACTORES DORAMASFLIX (STREAMWISH + PROXY / STREAMTAPE) ----------------
 
 
-async def extract_streamwish_hls(client: httpx.AsyncClient, embed_url: str, referer: str = "https://doramasflix.io/"):
+async def extract_streamwish_hls(
+    client: httpx.AsyncClient,
+    embed_url: str,
+    referer: str = "https://doramasflix.io/",
+):
   headers = {
       "User-Agent": USER_AGENT,
       "Referer": referer,
@@ -970,7 +974,7 @@ async def fetch_doramasflix_streams(
   return found_streams
 
 
-# ---------------- EXTRACTOR HTML (SERIESMETRO / FASTREAM) ----------------
+# ---------------- EXTRACTOR HTML (SERIESMETRO / TREMBED + FASTREAM) ----------------
 
 
 async def fetch_seriesmetro_streams(
@@ -1080,43 +1084,6 @@ async def fetch_seriesmetro_streams(
         continue
       page_html = page_resp.text
 
-    # Buscar embeds / iframes de Fastream o .m3u8 directos en la página
-    fastream_urls = list(
-        dict.fromkeys(
-            re.findall(
-                r"https?://(?:s\d+\.)?fastream\.to/[^\s'\"<>\\]+",
-                page_html.replace("\\/", "/"),
-            )
-        )
-    )
-    iframe_urls = list(
-        dict.fromkeys(
-            re.findall(
-                r'<iframe[^>]+src=["\']([^"\']+)["\']',
-                page_html,
-                re.IGNORECASE,
-            )
-        )
-    )
-
-    candidate_embeds = []
-    for u in fastream_urls:
-      if "/e/" in u or "/embed" in u:
-        candidate_embeds.append(u)
-    for u in iframe_urls:
-      full_u = urljoin(target_url, html_lib.unescape(u))
-      if full_u not in candidate_embeds:
-        candidate_embeds.append(full_u)
-
-    direct_m3u8 = list(
-        dict.fromkeys(
-            re.findall(
-                r"https?://[^\s'\"<>\\]+\.m3u8[^\s'\"<>\\]*",
-                page_html.replace("\\/", "/"),
-            )
-        )
-    )
-
     title_match = re.search(
         r'<meta property=["\']og:title["\'] content=["\']([^"\']+)["\']',
         page_html,
@@ -1129,31 +1096,78 @@ async def fetch_seriesmetro_streams(
         else title
     )
 
-    for m_url in direct_m3u8[:2]:
-      proxied = build_proxy_url(proxy_base_url, m_url, f"{base_url}/")
-      found_streams.append({
-          "name": "SeriesMetro\nFastream",
-          "title": f"{page_title} • SeriesMetro (HLS Proxy)",
-          "url": proxied,
-          "behaviorHints": {"notWebReady": False},
-      })
+    # Extraer enlaces ?trembed=... del HTML (src o data-src)
+    trembed_raw = re.findall(
+        r'(?:src|data-src)=["\']([^"\']*\?trembed=[^"\']*)["\']',
+        page_html,
+        re.IGNORECASE,
+    )
+    trembed_urls = []
+    for raw_u in trembed_raw:
+      full_u = urljoin(target_url, html_lib.unescape(raw_u))
+      if full_u not in trembed_urls:
+        trembed_urls.append(full_u)
 
-    for emb in candidate_embeds[:4]:
+    # Detectar etiqueta de idioma por índice (#options-0 -> Latino, #options-1 -> Castellano, #options-2 -> VOSE)
+    option_labels = {}
+    for idx_str, label_raw in re.findall(
+        r'href=["\']#options-(\d+)["\'][^>]*>(.*?)</a>',
+        page_html,
+        re.IGNORECASE | re.DOTALL,
+    ):
+      clean_label = re.sub(r"<[^>]+>", " ", label_raw)
+      clean_label = re.sub(r"\s+", " ", clean_label).strip()
+      clean_label = re.sub(r"^Opcion\s*\d+\s*-?\s*", "", clean_label, flags=re.IGNORECASE).strip()
+      if clean_label:
+        option_labels[idx_str] = clean_label
+
+    for tr_url in trembed_urls[:5]:
+      m_idx = re.search(r"[?&]trembed=(\d+)", tr_url)
+      opt_label = option_labels.get(m_idx.group(1), "Latino") if m_idx else "Latino"
       try:
-        hls_url = await extract_streamwish_hls(client, emb, target_url)
+        tr_resp = await client.get(
+            tr_url,
+            headers={**html_headers, "Referer": target_url},
+            follow_redirects=True,
+        )
       except Exception:
         continue
-      if hls_url:
-        parsed = urlparse(emb)
-        ref = f"{parsed.scheme}://{parsed.netloc}/" if parsed.netloc else f"{base_url}/"
-        proxied = build_proxy_url(proxy_base_url, hls_url, ref)
-        if not any(s["url"] == proxied for s in found_streams):
-          found_streams.append({
-              "name": "SeriesMetro\nFastream",
-              "title": f"{page_title} • SeriesMetro (HLS Proxy)",
-              "url": proxied,
-              "behaviorHints": {"notWebReady": False},
-          })
+      if tr_resp.status_code != 200:
+        continue
+      tr_html = tr_resp.text
+
+      embed_candidates = []
+      for u in re.findall(
+          r"https?://(?:s\d+\.)?fastream\.to/[^\s'\"<>\\]+",
+          tr_html.replace("\\/", "/"),
+      ):
+        if u not in embed_candidates:
+          embed_candidates.append(u)
+      for u in re.findall(
+          r'<iframe[^>]+src=["\']([^"\']+)["\']',
+          tr_html,
+          re.IGNORECASE,
+      ):
+        full_emb = urljoin(str(tr_resp.url), html_lib.unescape(u))
+        if full_emb not in embed_candidates:
+          embed_candidates.append(full_emb)
+
+      for emb in embed_candidates[:3]:
+        try:
+          hls_url = await extract_streamwish_hls(client, emb, str(tr_resp.url))
+        except Exception:
+          continue
+        if hls_url:
+          parsed = urlparse(emb)
+          ref = f"{parsed.scheme}://{parsed.netloc}/" if parsed.netloc else f"{base_url}/"
+          proxied = build_proxy_url(proxy_base_url, hls_url, ref)
+          if not any(s["url"] == proxied for s in found_streams):
+            found_streams.append({
+                "name": f"SeriesMetro\n{opt_label}",
+                "title": f"{page_title} • {opt_label} (Fastream Proxy)",
+                "url": proxied,
+                "behaviorHints": {"notWebReady": False},
+            })
 
     if found_streams:
       break
