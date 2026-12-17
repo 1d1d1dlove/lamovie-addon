@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import html as html_lib
 import json
 import re
@@ -84,7 +85,7 @@ def root():
 def make_manifest(addon_id: str, name: str, description: str):
   return {
       "id": addon_id,
-      "version": "2.2.0",
+      "version": "2.3.0",
       "name": name,
       "description": description,
       "resources": ["stream"],
@@ -139,7 +140,7 @@ def manifest_doramasflix():
   return make_manifest(
       "org.carol.doramasflix",
       "DoramasFlix Latino",
-      "Streams directos desde DoramasFlix (Streamtape)",
+      "Streams directos desde DoramasFlix (VOE / Streamtape)",
   )
 
 
@@ -167,7 +168,6 @@ async def get_spanish_titles(
     if t and t.lower() != text.lower() and t not in titles:
       titles.append(t)
 
-  # Intento 1: Wikidata por ID de IMDb
   try:
     sparql = f"""
         SELECT DISTINCT ?name WHERE {{
@@ -180,7 +180,7 @@ async def get_spanish_titles(
         "https://query.wikidata.org/sparql",
         params={"query": sparql, "format": "json"},
         headers={
-            "User-Agent": "LaMovieAddon/2.2 (https://lamovie-addon.onrender.com)"
+            "User-Agent": "LaMovieAddon/2.3 (https://lamovie-addon.onrender.com)"
         },
         timeout=12.0,
     )
@@ -190,7 +190,6 @@ async def get_spanish_titles(
   except Exception:
     pass
 
-  # Intento 2: Google Translate
   if not titles:
     try:
       resp = await client.get(
@@ -211,7 +210,6 @@ async def get_spanish_titles(
     except Exception:
       pass
 
-  # Intento 3: MyMemory
   if not titles:
     try:
       resp = await client.get(
@@ -226,7 +224,6 @@ async def get_spanish_titles(
     except Exception:
       pass
 
-  # Intento 4: Lingva
   if not titles:
     try:
       resp = await client.get(
@@ -644,7 +641,7 @@ async def fetch_hackstore_is_streams(
   return found_streams
 
 
-# ---------------- EXTRACTOR DORAMASFLIX (STREAMTAPE) ----------------
+# ---------------- EXTRACTORES DORAMASFLIX (VOE + STREAMTAPE) ----------------
 
 
 async def extract_streamtape_mp4(client: httpx.AsyncClient, embed_url: str):
@@ -674,6 +671,47 @@ async def extract_streamtape_mp4(client: httpx.AsyncClient, embed_url: str):
   if url.startswith("//"):
     url = "https:" + url
   return url
+
+
+async def extract_voe_hls(client: httpx.AsyncClient, embed_url: str):
+  headers = {"User-Agent": USER_AGENT, "Referer": "https://doramasflix.io/"}
+  resp = await client.get(embed_url, headers=headers, follow_redirects=True)
+  if resp.status_code != 200:
+    return None
+
+  html = resp.text
+
+  # VOE a veces redirige por JS: window.location.href = '...'
+  redir = re.search(
+      r"window\.location\.href\s*=\s*['\"](https?://[^'\"]+)['\"]", html
+  )
+  if redir:
+    resp = await client.get(
+        redir.group(1), headers=headers, follow_redirects=True
+    )
+    if resp.status_code != 200:
+      return None
+    html = resp.text
+
+  # Caso 1: 'hls': 'base64...' o directo .m3u8
+  hls_match = re.search(r"['\"]hls['\"]\s*:\s*['\"]([^'\"]+)['\"]", html)
+  if hls_match:
+    val = hls_match.group(1)
+    if val.startswith("http"):
+      return val
+    try:
+      decoded = base64.b64decode(val).decode("utf-8", errors="ignore")
+      if decoded.startswith("http"):
+        return decoded
+    except Exception:
+      pass
+
+  # Caso 2: cualquier link directo .m3u8 en el HTML
+  m3u8_match = re.search(r"https?://[^\s'\"<>]+\.m3u8[^\s'\"<>]*", html)
+  if m3u8_match:
+    return m3u8_match.group(0)
+
+  return None
 
 
 async def resolve_embedshortener(
@@ -738,41 +776,53 @@ async def fetch_doramasflix_streams(
     if r.status_code != 200:
       continue
 
-    short_links = re.findall(
-        r"https://embedshortener\.co/e/[A-Za-z0-9\-_\.]+",
-        r.text.replace("\\/", "/"),
+    short_links = list(
+        dict.fromkeys(
+            re.findall(
+                r"https://embedshortener\.co/e/[A-Za-z0-9\-_\.]+",
+                r.text.replace("\\/", "/"),
+            )
+        )
     )
     if not short_links:
       continue
 
-    seen = set()
     for s_url in short_links:
-      if s_url in seen:
-        continue
-      seen.add(s_url)
-
       try:
         iframe_url = await resolve_embedshortener(client, s_url)
       except Exception:
         continue
-      if not iframe_url or "streamtape.com" not in iframe_url:
+      if not iframe_url:
         continue
 
-      try:
-        mp4_url = await extract_streamtape_mp4(client, iframe_url)
-      except Exception:
-        continue
-      if not mp4_url:
-        continue
+      # VOE
+      if "voe.sx" in iframe_url:
+        try:
+          hls_url = await extract_voe_hls(client, iframe_url)
+        except Exception:
+          continue
+        if hls_url:
+          found_streams.append({
+              "name": "DoramasFlix\nVOE",
+              "title": f"{title} {season}x{episode} • DoramasFlix (VOE)",
+              "url": hls_url,
+              "behaviorHints": {"notWebReady": False},
+          })
 
-      found_streams.append({
-          "name": "DoramasFlix\nStreamtape",
-          "title": f"{title} {season}x{episode} • DoramasFlix",
-          "url": mp4_url,
-          "behaviorHints": {
-              "notWebReady": False,
-          },
-      })
+      # Streamtape
+      elif "streamtape.com" in iframe_url:
+        try:
+          mp4_url = await extract_streamtape_mp4(client, iframe_url)
+        except Exception:
+          continue
+        if mp4_url:
+          found_streams.append({
+              "name": "DoramasFlix\nStreamtape",
+              "title": f"{title} {season}x{episode} • DoramasFlix",
+              "url": mp4_url,
+              "behaviorHints": {"notWebReady": False},
+          })
+
     if found_streams:
       break
 
@@ -800,10 +850,12 @@ async def debug_doramasflix(slug: str, season: int, episode: int):
     results = []
     for s_url in short_links:
       iframe_url = await resolve_embedshortener(client, s_url)
-      mp4_url = None
+      video_url = None
       if iframe_url and "streamtape.com" in iframe_url:
-        mp4_url = await extract_streamtape_mp4(client, iframe_url)
-      results.append({"iframe_url": iframe_url, "mp4_url": mp4_url})
+        video_url = await extract_streamtape_mp4(client, iframe_url)
+      elif iframe_url and "voe.sx" in iframe_url:
+        video_url = await extract_voe_hls(client, iframe_url)
+      results.append({"iframe_url": iframe_url, "video_url": video_url})
     return {
         "ep_url": ep_url,
         "status": r.status_code,
