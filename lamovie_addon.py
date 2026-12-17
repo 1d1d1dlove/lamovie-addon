@@ -681,7 +681,6 @@ async def extract_voe_hls(client: httpx.AsyncClient, embed_url: str):
 
   html = resp.text
 
-  # VOE a veces redirige por JS: window.location.href = '...'
   redir = re.search(
       r"window\.location\.href\s*=\s*['\"](https?://[^'\"]+)['\"]", html
   )
@@ -693,7 +692,6 @@ async def extract_voe_hls(client: httpx.AsyncClient, embed_url: str):
       return None
     html = resp.text
 
-  # Caso 1: 'hls': 'base64...' o directo .m3u8
   hls_match = re.search(r"['\"]hls['\"]\s*:\s*['\"]([^'\"]+)['\"]", html)
   if hls_match:
     val = hls_match.group(1)
@@ -706,7 +704,6 @@ async def extract_voe_hls(client: httpx.AsyncClient, embed_url: str):
     except Exception:
       pass
 
-  # Caso 2: cualquier link directo .m3u8 en el HTML
   m3u8_match = re.search(r"https?://[^\s'\"<>]+\.m3u8[^\s'\"<>]*", html)
   if m3u8_match:
     return m3u8_match.group(0)
@@ -795,7 +792,6 @@ async def fetch_doramasflix_streams(
       if not iframe_url:
         continue
 
-      # VOE
       if "voe.sx" in iframe_url:
         try:
           hls_url = await extract_voe_hls(client, iframe_url)
@@ -809,7 +805,6 @@ async def fetch_doramasflix_streams(
               "behaviorHints": {"notWebReady": False},
           })
 
-      # Streamtape
       elif "streamtape.com" in iframe_url:
         try:
           mp4_url = await extract_streamtape_mp4(client, iframe_url)
@@ -864,28 +859,30 @@ async def debug_doramasflix(slug: str, season: int, episode: int):
     }
 
 
-@app.get("/debug/voe")
-async def debug_voe(url: str = "https://voe.sx/e/ljjobh2owsul"):
+@app.get("/debug/check")
+async def debug_check():
+  urls = [
+      "https://ghbrisk.com/e/udt9kqmvrie0",
+      "https://bysefujedu.com/e/uysvcx5f6v67",
+  ]
   headers = {"User-Agent": USER_AGENT, "Referer": "https://doramasflix.io/"}
+  out = []
   async with httpx.AsyncClient(timeout=20.0, follow_redirects=True) as client:
-    r = await client.get(url, headers=headers)
-    html = r.text
-    redir = re.search(
-        r"window\.location\.href\s*=\s*['\"](https?://[^'\"]+)['\"]", html
-    )
-    final_url = str(r.url)
-    if redir:
-      r2 = await client.get(redir.group(1), headers=headers)
-      html = r2.text
-      final_url = str(r2.url)
-    return {
-        "status": r.status_code,
-        "final_url": final_url,
-        "html_len": len(html),
-        "has_m3u8": ".m3u8" in html,
-        "has_hls": "hls" in html.lower(),
-        "snippet": html[:1500],
-    }
+    for u in urls:
+      try:
+        r = await client.get(u, headers=headers)
+        out.append({
+            "url": u,
+            "status": r.status_code,
+            "html_len": len(r.text),
+            "has_ddos_guard": "ddos-guard" in r.text.lower(),
+            "has_m3u8": ".m3u8" in r.text,
+            "has_eval": "eval(function(p,a,c,k,e,d)" in r.text,
+            "snippet": r.text[:400],
+        })
+      except Exception as e:
+        out.append({"url": u, "error": str(e)})
+  return out
 
 
 # ---------------- ENDPOINT UNIFICADO (EN PARALELO Y ORDENADO) ----------------
