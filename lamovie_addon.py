@@ -5,7 +5,7 @@ from urllib.parse import quote
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-app = FastAPI(title="LaMovie Nuvio Addon")
+app = FastAPI(title="LaMovie + Hackstore Nuvio Addon")
 
 app.add_middleware(
     CORSMiddleware,
@@ -21,25 +21,45 @@ USER_AGENT = (
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36"
 )
 
-LAMOVIE_HEADERS = {
-    "Accept": "application/json",
-    "Referer": "https://lamovie.org/",
-    "User-Agent": USER_AGENT,
-}
+SOURCES = [
+    {
+        "name": "LaMovie",
+        "base_url": "https://lamovie.org",
+        "referer": "https://lamovie.org/",
+        "bearer": LAMOVIE_BEARER,
+    },
+    {
+        "name": "Hackstore",
+        "base_url": "https://hackstore.mx",
+        "referer": "https://hackstore.mx/",
+        "bearer": None,
+    },
+]
+
+
+def get_source_headers(source: dict, with_auth: bool = False):
+    headers = {
+        "Accept": "application/json",
+        "Referer": source["referer"],
+        "User-Agent": USER_AGENT,
+    }
+    if with_auth and source.get("bearer"):
+        headers["Authorization"] = f"Bearer {source['bearer']}"
+    return headers
 
 
 @app.get("/")
 def root():
-    return {"status": "ok", "addon": "LaMovie Latino"}
+    return {"status": "ok", "addon": "LaMovie + Hackstore Latino"}
 
 
 @app.get("/manifest.json")
 def get_manifest():
     return {
         "id": "org.carol.lamovie",
-        "version": "1.0.0",
+        "version": "1.1.0",
         "name": "LaMovie Latino",
-        "description": "Streams directos desde LaMovie (Vimeos HLS)",
+        "description": "Streams directos desde LaMovie y Hackstore (Vimeos HLS)",
         "resources": ["stream"],
         "types": ["movie", "series"],
         "idPrefixes": ["tt"],
@@ -131,17 +151,17 @@ async def get_spanish_titles(client: httpx.AsyncClient, imdb_id: str, text: str)
 
 
 async def get_episode_post_id(
-    client: httpx.AsyncClient, show_id, season: int, episode: int
+    client: httpx.AsyncClient, source: dict, show_id, season: int, episode: int
 ):
     resp = await client.get(
-        "https://lamovie.org/wp-api/v1/single/episodes/list",
+        f"{source['base_url']}/wp-api/v1/single/episodes/list",
         params={
             "_id": show_id,
             "season": season,
             "page": 1,
             "postsPerPage": 50,
         },
-        headers=LAMOVIE_HEADERS,
+        headers=get_source_headers(source),
     )
     if resp.status_code != 200:
         return None
@@ -155,10 +175,10 @@ async def get_episode_post_id(
     return None
 
 
-async def extract_vimeos_hls(client: httpx.AsyncClient, embed_url: str):
+async def extract_vimeos_hls(client: httpx.AsyncClient, embed_url: str, referer: str):
     embed_url = embed_url.replace("\\/", "/")
     headers = {
-        "Referer": "https://lamovie.org/",
+        "Referer": referer,
         "User-Agent": USER_AGENT,
         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
     }
@@ -225,6 +245,119 @@ async def build_queries(client: httpx.AsyncClient, imdb_id: str, title: str):
     return spanish_titles, queries
 
 
+async def fetch_source_streams(
+    client: httpx.AsyncClient,
+    source: dict,
+    content_type: str,
+    title: str,
+    year: str,
+    queries: list,
+    season: int,
+    episode: int,
+):
+    found_streams = []
+    expected_types = {"movies"} if content_type == "movie" else {"tvshows", "animes"}
+    candidates = []
+    seen_ids = set()
+
+    for q in queries:
+        try:
+            search_resp = await client.get(
+                f"{source['base_url']}/wp-api/v1/search",
+                params={"postType": "any", "q": q, "postsPerPage": 15},
+                headers=get_source_headers(source),
+            )
+        except Exception:
+            continue
+        if search_resp.status_code != 200:
+            continue
+        posts = search_resp.json().get("data", {}).get("posts", [])
+        for p in posts:
+            pid = p.get("_id")
+            if not pid or pid in seen_ids:
+                continue
+            if p.get("type") in expected_types:
+                seen_ids.add(pid)
+                candidates.append(p)
+
+    if year:
+        candidates.sort(
+            key=lambda p: 0 if year in str(p.get("release_date", "")) else 1
+        )
+
+    if not candidates:
+        return found_streams
+
+    player_headers = get_source_headers(source, with_auth=True)
+
+    for chosen in candidates[:5]:
+        post_id = chosen.get("_id")
+        target_id = post_id
+
+        if content_type == "series":
+            try:
+                ep_id = await get_episode_post_id(
+                    client, source, post_id, season, episode
+                )
+            except Exception:
+                continue
+            if not ep_id:
+                continue
+            target_id = ep_id
+
+        try:
+            player_resp = await client.get(
+                f"{source['base_url']}/wp-api/v1/player",
+                params={"postId": target_id, "demo": 0},
+                headers=player_headers,
+            )
+        except Exception:
+            continue
+        if player_resp.status_code != 200:
+            continue
+
+        embeds = player_resp.json().get("data", {}).get("embeds", [])
+        for embed in embeds:
+            embed_url = embed.get("url", "").replace("\\/", "/")
+            if "vimeos.net" not in embed_url:
+                continue
+
+            try:
+                m3u8_url, credential = await extract_vimeos_hls(
+                    client, embed_url, source["referer"]
+                )
+            except Exception:
+                continue
+            if not m3u8_url:
+                continue
+
+            lang = embed.get("language", "Latino")
+            quality = embed.get("quality", "Full HD")
+            req_headers = {
+                "Origin": "https://vimeos.net",
+                "Referer": "https://vimeos.net/",
+                "User-Agent": USER_AGENT,
+            }
+            if credential:
+                req_headers["X-Xvs-Playback"] = credential
+
+            found_streams.append(
+                {
+                    "name": f"{source['name']}\n{quality}",
+                    "title": f"{chosen.get('title', title)} • {lang} (Vimeos)",
+                    "url": m3u8_url,
+                    "behaviorHints": {
+                        "notWebReady": True,
+                        "proxyHeaders": {"request": req_headers},
+                    },
+                }
+            )
+        if found_streams:
+            break
+
+    return found_streams
+
+
 @app.get("/debug/{content_type}/{content_id}")
 async def debug_lookup(content_type: str, content_id: str):
     imdb_id = content_id.split(":")[0]
@@ -234,25 +367,31 @@ async def debug_lookup(content_type: str, content_id: str):
             return {"error": "No se encontro metadata en Cinemeta"}
         spanish_titles, queries = await build_queries(client, imdb_id, title)
         found = {}
-        for q in queries:
-            r = await client.get(
-                "https://lamovie.org/wp-api/v1/search",
-                params={"postType": "any", "q": q, "postsPerPage": 10},
-                headers=LAMOVIE_HEADERS,
-            )
-            if r.status_code == 200:
-                posts = r.json().get("data", {}).get("posts", [])
-                found[q] = [
-                    {
-                        "_id": p.get("_id"),
-                        "title": p.get("title"),
-                        "type": p.get("type"),
-                        "release_date": p.get("release_date"),
-                    }
-                    for p in posts
-                ]
-            else:
-                found[q] = f"HTTP {r.status_code}"
+        for source in SOURCES:
+            source_found = {}
+            for q in queries:
+                try:
+                    r = await client.get(
+                        f"{source['base_url']}/wp-api/v1/search",
+                        params={"postType": "any", "q": q, "postsPerPage": 10},
+                        headers=get_source_headers(source),
+                    )
+                    if r.status_code == 200:
+                        posts = r.json().get("data", {}).get("posts", [])
+                        source_found[q] = [
+                            {
+                                "_id": p.get("_id"),
+                                "title": p.get("title"),
+                                "type": p.get("type"),
+                                "release_date": p.get("release_date"),
+                            }
+                            for p in posts
+                        ]
+                    else:
+                        source_found[q] = f"HTTP {r.status_code}"
+                except Exception as e:
+                    source_found[q] = str(e)
+            found[source["name"]] = source_found
         return {
             "imdb_title": title,
             "year": year,
@@ -278,90 +417,10 @@ async def get_streams(content_type: str, content_id: str):
 
         _, queries = await build_queries(client, imdb_id, title)
 
-        expected_types = {"movies"} if content_type == "movie" else {"tvshows", "animes"}
-        candidates = []
-        seen_ids = set()
-
-        for q in queries:
-            search_resp = await client.get(
-                "https://lamovie.org/wp-api/v1/search",
-                params={"postType": "any", "q": q, "postsPerPage": 15},
-                headers=LAMOVIE_HEADERS,
+        for source in SOURCES:
+            source_streams = await fetch_source_streams(
+                client, source, content_type, title, year, queries, season, episode
             )
-            if search_resp.status_code != 200:
-                continue
-            posts = search_resp.json().get("data", {}).get("posts", [])
-            for p in posts:
-                pid = p.get("_id")
-                if not pid or pid in seen_ids:
-                    continue
-                if p.get("type") in expected_types:
-                    seen_ids.add(pid)
-                    candidates.append(p)
-
-        if year:
-            candidates.sort(
-                key=lambda p: 0 if year in str(p.get("release_date", "")) else 1
-            )
-
-        if not candidates:
-            return {"streams": []}
-
-        player_headers = {
-            **LAMOVIE_HEADERS,
-            "Authorization": f"Bearer {LAMOVIE_BEARER}",
-        }
-
-        for chosen in candidates[:5]:
-            post_id = chosen.get("_id")
-            target_id = post_id
-
-            if content_type == "series":
-                ep_id = await get_episode_post_id(client, post_id, season, episode)
-                if not ep_id:
-                    continue
-                target_id = ep_id
-
-            player_resp = await client.get(
-                "https://lamovie.org/wp-api/v1/player",
-                params={"postId": target_id, "demo": 0},
-                headers=player_headers,
-            )
-            if player_resp.status_code != 200:
-                continue
-
-            embeds = player_resp.json().get("data", {}).get("embeds", [])
-            for embed in embeds:
-                embed_url = embed.get("url", "").replace("\\/", "/")
-                if "vimeos.net" not in embed_url:
-                    continue
-
-                m3u8_url, credential = await extract_vimeos_hls(client, embed_url)
-                if not m3u8_url:
-                    continue
-
-                lang = embed.get("language", "Latino")
-                quality = embed.get("quality", "Full HD")
-                req_headers = {
-                    "Origin": "https://vimeos.net",
-                    "Referer": "https://vimeos.net/",
-                    "User-Agent": USER_AGENT,
-                }
-                if credential:
-                    req_headers["X-Xvs-Playback"] = credential
-
-                streams.append(
-                    {
-                        "name": f"LaMovie\n{quality}",
-                        "title": f"{chosen.get('title', title)} • {lang} (Vimeos)",
-                        "url": m3u8_url,
-                        "behaviorHints": {
-                            "notWebReady": True,
-                            "proxyHeaders": {"request": req_headers},
-                        },
-                    }
-                )
-            if streams:
-                break
+            streams.extend(source_streams)
 
     return {"streams": streams}
