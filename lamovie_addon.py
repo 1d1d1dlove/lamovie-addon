@@ -126,7 +126,7 @@ def build_proxy_url(base_url: str, target_url: str, referer: str) -> str:
 def root():
   return {
       "status": "ok",
-      "version": "3.0.2",
+      "version": "3.0.3",
       "addons": {
           "Todos (independiente)": "/all/manifest.json",
           "LaMovie": "/lamovie/manifest.json",
@@ -141,7 +141,7 @@ def root():
 def make_manifest(addon_id: str, name: str, description: str):
   return {
       "id": addon_id,
-      "version": "3.0.2",
+      "version": "3.0.3",
       "name": name,
       "description": description,
       "resources": ["stream"],
