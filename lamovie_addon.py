@@ -6,7 +6,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 import httpx
 
-app = FastAPI(title="LaMovie + Hackstore + Hackstore.is Nuvio Addon")
+app = FastAPI(title="LaMovie / Hackstore / Hackstore.is Addons")
 
 app.add_middleware(
     CORSMiddleware,
@@ -22,20 +22,27 @@ USER_AGENT = (
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36"
 )
 
-SOURCES = [
-    {
+WP_SOURCES = {
+    "lamovie": {
+        "id": "org.carol.lamovie",
         "name": "LaMovie",
         "base_url": "https://lamovie.org",
         "referer": "https://lamovie.org/",
         "bearer": LAMOVIE_BEARER,
     },
-    {
-        "name": "Hackstore",
+    "hackstore": {
+        "id": "org.carol.hackstore",
+        "name": "Hackstore.mx",
         "base_url": "https://hackstore.mx",
         "referer": "https://hackstore.mx/",
         "bearer": None,
     },
-]
+}
+
+STOPWORDS = {
+    "los", "las", "del", "una", "uno", "por", "para", "con", "sin",
+    "the", "and", "for", "from", "with", "that", "this",
+}
 
 
 def get_source_headers(source: dict, with_auth: bool = False):
@@ -49,29 +56,73 @@ def get_source_headers(source: dict, with_auth: bool = False):
   return headers
 
 
+def not_found_stream(source_name: str):
+  return [
+      {
+          "name": f"{source_name}\nNo encontrado",
+          "title": f"No se encontró en {source_name}",
+          "externalUrl": "https://stremio.com",
+      }
+  ]
+
+
 @app.get("/")
 def root():
   return {
       "status": "ok",
-      "addon": "LaMovie + Hackstore + Hackstore.is Latino",
+      "addons": {
+          "LaMovie": "/lamovie/manifest.json",
+          "Hackstore.mx": "/hackstore/manifest.json",
+          "Hackstore.is": "/hackstore-is/manifest.json",
+      },
   }
 
 
-@app.get("/manifest.json")
-def get_manifest():
+def make_manifest(addon_id: str, name: str, description: str):
   return {
-      "id": "org.carol.lamovie",
-      "version": "1.2.1",
-      "name": "LaMovie Latino",
-      "description": (
-          "Streams directos desde LaMovie, Hackstore y Hackstore.is (Vimeos"
-          " HLS)"
-      ),
+      "id": addon_id,
+      "version": "2.0.0",
+      "name": name,
+      "description": description,
       "resources": ["stream"],
       "types": ["movie", "series"],
       "idPrefixes": ["tt"],
       "catalogs": [],
   }
+
+
+# ---------------- MANIFESTS INDEPENDIENTES ----------------
+
+
+@app.get("/manifest.json")
+@app.get("/lamovie/manifest.json")
+def manifest_lamovie():
+  return make_manifest(
+      "org.carol.lamovie",
+      "LaMovie Latino",
+      "Streams directos desde LaMovie (Vimeos HLS)",
+  )
+
+
+@app.get("/hackstore/manifest.json")
+def manifest_hackstore():
+  return make_manifest(
+      "org.carol.hackstore",
+      "Hackstore.mx Latino",
+      "Streams directos desde Hackstore.mx (Vimeos HLS)",
+  )
+
+
+@app.get("/hackstore-is/manifest.json")
+def manifest_hackstore_is():
+  return make_manifest(
+      "org.carol.hackstoreis",
+      "Hackstore.is Latino",
+      "Streams directos desde Hackstore.is (Vimeos HLS)",
+  )
+
+
+# ---------------- FUNCIONES COMUNES ----------------
 
 
 async def get_imdb_meta(
@@ -95,7 +146,7 @@ async def get_spanish_titles(
     if t and t.lower() != text.lower() and t not in titles:
       titles.append(t)
 
-  # Intento 1: Wikidata por ID de IMDb (etiqueta principal + alias en español)
+  # Intento 1: Wikidata por ID de IMDb
   try:
     sparql = f"""
         SELECT DISTINCT ?name WHERE {{
@@ -108,7 +159,7 @@ async def get_spanish_titles(
         "https://query.wikidata.org/sparql",
         params={"query": sparql, "format": "json"},
         headers={
-            "User-Agent": "LaMovieAddon/1.0 (https://lamovie-addon.onrender.com)"
+            "User-Agent": "LaMovieAddon/2.0 (https://lamovie-addon.onrender.com)"
         },
         timeout=12.0,
     )
@@ -118,7 +169,7 @@ async def get_spanish_titles(
   except Exception:
     pass
 
-  # Intento 2: Google Translate (solo si Wikidata no devolvió nada)
+  # Intento 2: Google Translate
   if not titles:
     try:
       resp = await client.get(
@@ -167,6 +218,27 @@ async def get_spanish_titles(
       pass
 
   return titles
+
+
+async def build_queries(client: httpx.AsyncClient, imdb_id: str, title: str):
+  spanish_titles = await get_spanish_titles(client, imdb_id, title)
+
+  raw_queries = list(spanish_titles)
+  raw_queries.append(title)
+
+  queries = []
+  for t in raw_queries:
+    if t and t not in queries:
+      queries.append(t)
+    if ":" in t:
+      for chunk in (t.split(":")[0].strip(), t.split(":")[-1].strip()):
+        if chunk and chunk not in queries:
+          queries.append(chunk)
+    clean_t = re.sub(r"[^a-zA-Z0-9áéíóúÁÉÍÓÚñÑ\s]", " ", t).strip()
+    if clean_t and clean_t not in queries:
+      queries.append(clean_t)
+
+  return spanish_titles, queries
 
 
 async def get_episode_post_id(
@@ -251,25 +323,7 @@ async def extract_vimeos_hls(
   return guard_data.get("url"), guard_data.get("credential")
 
 
-async def build_queries(client: httpx.AsyncClient, imdb_id: str, title: str):
-  spanish_titles = await get_spanish_titles(client, imdb_id, title)
-
-  raw_queries = list(spanish_titles)
-  raw_queries.append(title)
-
-  queries = []
-  for t in raw_queries:
-    if t and t not in queries:
-      queries.append(t)
-    if ":" in t:
-      for chunk in (t.split(":")[0].strip(), t.split(":")[-1].strip()):
-        if chunk and chunk not in queries:
-          queries.append(chunk)
-    clean_t = re.sub(r"[^a-zA-Z0-9áéíóúÁÉÍÓÚñÑ\s]", " ", t).strip()
-    if clean_t and clean_t not in queries:
-      queries.append(clean_t)
-
-  return spanish_titles, queries
+# ---------------- EXTRACTOR WP-API (LAMOVIE / HACKSTORE.MX) ----------------
 
 
 async def fetch_source_streams(
@@ -385,6 +439,9 @@ async def fetch_source_streams(
   return found_streams
 
 
+# ---------------- EXTRACTOR HTML (HACKSTORE.IS) ----------------
+
+
 async def fetch_hackstore_is_streams(
     client: httpx.AsyncClient,
     content_type: str,
@@ -394,7 +451,6 @@ async def fetch_hackstore_is_streams(
     season: int,
     episode: int,
 ):
-  """Scraping clásico de https://hackstore.is/ (búsqueda ?s= y /play.php?u=...)."""
   found_streams = []
   base_url = "https://hackstore.is"
   html_headers = {
@@ -405,15 +461,15 @@ async def fetch_hackstore_is_streams(
       "Referer": f"{base_url}/",
   }
 
-  candidates = []
   seen_urls = set()
+  scored_candidates = []
 
   if content_type == "movie":
     path_pattern = r"https://hackstore\.is/peliculas/[a-zA-Z0-9\-]+/?"
   else:
     path_pattern = r"https://hackstore\.is/(?:series|animes)/[a-zA-Z0-9\-]+/?"
 
-  for q in queries[:3]:
+  for q in queries[:5]:
     try:
       r = await client.get(
           f"{base_url}/",
@@ -427,22 +483,29 @@ async def fetch_hackstore_is_streams(
       continue
 
     slug_words = [
-        w.lower() for w in re.findall(r"[a-zA-Z0-9]+", q) if len(w) >= 3
+        w.lower()
+        for w in re.findall(r"[a-zA-Z0-9]+", q)
+        if len(w) >= 3 and w.lower() not in STOPWORDS
     ]
+    if not slug_words:
+      continue
+
     for url in re.findall(path_pattern, r.text):
       clean_url = url.rstrip("/") + "/"
       url_lower = clean_url.lower()
       if clean_url in seen_urls:
         continue
-      if slug_words and not any(w in url_lower for w in slug_words):
-        continue
-      seen_urls.add(clean_url)
-      candidates.append(clean_url)
-    if candidates:
-      break
 
-  if year:
-    candidates.sort(key=lambda u: 0 if year in u else 1)
+      hits = sum(1 for w in slug_words if w in url_lower)
+      has_year = bool(year and year in url_lower)
+
+      if hits == len(slug_words) or (has_year and hits >= 1):
+        seen_urls.add(clean_url)
+        score = (1 if has_year else 0, hits)
+        scored_candidates.append((score, clean_url))
+
+  scored_candidates.sort(key=lambda x: x[0], reverse=True)
+  candidates = [u for _, u in scored_candidates]
 
   for page_url in candidates[:5]:
     target_url = page_url
@@ -456,7 +519,6 @@ async def fetch_hackstore_is_streams(
       continue
     page_html = page_resp.text
 
-    # Para series/animes, buscamos el link del episodio (ej: 1x05, temporada-1-episodio-5, etc.)
     if content_type == "series":
       ep_patterns = [
           rf'href=["\'](https://hackstore\.is/[^"\']*{season}x0?{episode}[^"\']*)["\']',
@@ -481,7 +543,6 @@ async def fetch_hackstore_is_streams(
         continue
       page_html = page_resp.text
 
-    # Extraer data-player-src="/play.php?..." de la pestaña vimeos
     matches = re.findall(
         r'data-player-src=["\'](/play\.php\?[^"\']+)["\'][^>]*>\s*vimeos\s*(?:<span[^>]*>([^<]*)</span>)?',
         page_html,
@@ -555,74 +616,79 @@ async def fetch_hackstore_is_streams(
   return found_streams
 
 
-@app.get("/debug/{content_type}/{content_id}")
-async def debug_lookup(content_type: str, content_id: str):
-  imdb_id = content_id.split(":")[0]
-  async with httpx.AsyncClient(timeout=20.0) as client:
-    title, year = await get_imdb_meta(client, content_type, imdb_id)
-    if not title:
-      return {"error": "No se encontro metadata en Cinemeta"}
-    spanish_titles, queries = await build_queries(client, imdb_id, title)
-    found = {}
-    for source in SOURCES:
-      source_found = {}
-      for q in queries:
-        try:
-          r = await client.get(
-              f"{source['base_url']}/wp-api/v1/search",
-              params={"postType": "any", "q": q, "postsPerPage": 10},
-              headers=get_source_headers(source),
-          )
-          if r.status_code == 200:
-            posts = r.json().get("data", {}).get("posts", [])
-            source_found[q] = [
-                {
-                    "_id": p.get("_id"),
-                    "title": p.get("title"),
-                    "type": p.get("type"),
-                    "release_date": p.get("release_date"),
-                }
-                for p in posts
-            ]
-          else:
-            source_found[q] = f"HTTP {r.status_code}"
-        except Exception as e:
-          source_found[q] = str(e)
-      found[source["name"]] = source_found
-    return {
-        "imdb_title": title,
-        "year": year,
-        "spanish_titles": spanish_titles,
-        "queries": queries,
-        "results": found,
-    }
+# ---------------- ENDPOINTS STREAM SEPARADOS ----------------
 
 
 @app.get("/stream/{content_type}/{content_id}.json")
-async def get_streams(content_type: str, content_id: str):
+@app.get("/lamovie/stream/{content_type}/{content_id}.json")
+async def stream_lamovie(content_type: str, content_id: str):
   parts = content_id.split(":")
   imdb_id = parts[0]
   season = int(parts[1]) if len(parts) > 1 else 0
   episode = int(parts[2]) if len(parts) > 2 else 0
 
-  streams = []
+  async with httpx.AsyncClient(timeout=20.0) as client:
+    title, year = await get_imdb_meta(client, content_type, imdb_id)
+    if not title:
+      return {"streams": not_found_stream("LaMovie")}
+    _, queries = await build_queries(client, imdb_id, title)
+    streams = await fetch_source_streams(
+        client,
+        WP_SOURCES["lamovie"],
+        content_type,
+        title,
+        year,
+        queries,
+        season,
+        episode,
+    )
+    if not streams:
+      return {"streams": not_found_stream("LaMovie")}
+    return {"streams": streams}
+
+
+@app.get("/hackstore/stream/{content_type}/{content_id}.json")
+async def stream_hackstore(content_type: str, content_id: str):
+  parts = content_id.split(":")
+  imdb_id = parts[0]
+  season = int(parts[1]) if len(parts) > 1 else 0
+  episode = int(parts[2]) if len(parts) > 2 else 0
 
   async with httpx.AsyncClient(timeout=20.0) as client:
     title, year = await get_imdb_meta(client, content_type, imdb_id)
     if not title:
-      return {"streams": []}
-
+      return {"streams": not_found_stream("Hackstore.mx")}
     _, queries = await build_queries(client, imdb_id, title)
+    streams = await fetch_source_streams(
+        client,
+        WP_SOURCES["hackstore"],
+        content_type,
+        title,
+        year,
+        queries,
+        season,
+        episode,
+    )
+    if not streams:
+      return {"streams": not_found_stream("Hackstore.mx")}
+    return {"streams": streams}
 
-    for source in SOURCES:
-      source_streams = await fetch_source_streams(
-          client, source, content_type, title, year, queries, season, episode
-      )
-      streams.extend(source_streams)
 
-    hackstore_is_streams = await fetch_hackstore_is_streams(
+@app.get("/hackstore-is/stream/{content_type}/{content_id}.json")
+async def stream_hackstore_is(content_type: str, content_id: str):
+  parts = content_id.split(":")
+  imdb_id = parts[0]
+  season = int(parts[1]) if len(parts) > 1 else 0
+  episode = int(parts[2]) if len(parts) > 2 else 0
+
+  async with httpx.AsyncClient(timeout=20.0) as client:
+    title, year = await get_imdb_meta(client, content_type, imdb_id)
+    if not title:
+      return {"streams": not_found_stream("Hackstore.is")}
+    _, queries = await build_queries(client, imdb_id, title)
+    streams = await fetch_hackstore_is_streams(
         client, content_type, title, year, queries, season, episode
     )
-    streams.extend(hackstore_is_streams)
-
-  return {"streams": streams}
+    if not streams:
+      return {"streams": not_found_stream("Hackstore.is")}
+    return {"streams": streams}
