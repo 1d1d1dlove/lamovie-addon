@@ -789,26 +789,27 @@ async def debug_doramasflix(slug: str, season: int, episode: int):
   headers = {"User-Agent": USER_AGENT, "Referer": f"{base_url}/"}
   async with httpx.AsyncClient(timeout=20.0) as client:
     r = await client.get(ep_url, headers=headers, follow_redirects=True)
-    short_links = re.findall(
-        r"https://embedshortener\.co/e/[A-Za-z0-9\-_\.]+",
-        r.text.replace("\\/", "/"),
+    short_links = list(
+        dict.fromkeys(
+            re.findall(
+                r"https://embedshortener\.co/e/[A-Za-z0-9\-_\.]+",
+                r.text.replace("\\/", "/"),
+            )
+        )
     )
-    info = {
-        "ep_url": ep_url,
-        "status": r.status_code,
-        "html_len": len(r.text),
-        "short_links_found": len(short_links),
-        "sample_short_link": short_links[0] if short_links else None,
-        "resolve_result": None,
-        "streamtape_result": None,
-    }
-    if short_links:
-      iframe_url = await resolve_embedshortener(client, short_links[0])
-      info["resolve_result"] = iframe_url
+    results = []
+    for s_url in short_links:
+      iframe_url = await resolve_embedshortener(client, s_url)
+      mp4_url = None
       if iframe_url and "streamtape.com" in iframe_url:
         mp4_url = await extract_streamtape_mp4(client, iframe_url)
-        info["streamtape_result"] = mp4_url
-    return info
+      results.append({"iframe_url": iframe_url, "mp4_url": mp4_url})
+    return {
+        "ep_url": ep_url,
+        "status": r.status_code,
+        "short_links_found": len(short_links),
+        "results": results,
+    }
 
 
 # ---------------- ENDPOINT UNIFICADO (EN PARALELO Y ORDENADO) ----------------
