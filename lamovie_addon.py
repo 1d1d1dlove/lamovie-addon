@@ -45,7 +45,7 @@ WP_SOURCES = {
 STOPWORDS = {
     "los", "las", "del", "una", "uno", "por", "para", "con", "sin",
     "the", "and", "for", "from", "with", "that", "this", "ver", "pelicula",
-    "completa", "espanol", "latino", "online", "gratis",
+    "completa", "espanol", "latino", "online", "gratis", "seriesmetro",
 }
 
 DORAMAS_SLUG_ALIASES = {
@@ -126,7 +126,7 @@ def build_proxy_url(base_url: str, target_url: str, referer: str) -> str:
 def root():
   return {
       "status": "ok",
-      "version": "3.0.1",
+      "version": "3.0.2",
       "addons": {
           "Todos (independiente)": "/all/manifest.json",
           "LaMovie": "/lamovie/manifest.json",
@@ -141,7 +141,7 @@ def root():
 def make_manifest(addon_id: str, name: str, description: str):
   return {
       "id": addon_id,
-      "version": "3.0.1",
+      "version": "3.0.2",
       "name": name,
       "description": description,
       "resources": ["stream"],
@@ -512,7 +512,7 @@ async def fetch_source_streams(
 
   title_keywords = extract_keywords([title] + queries[:2])
 
-  for q in queries[:3]:
+  for q in queries[:4]:
     try:
       search_resp = await client.get(
           f"{source['base_url']}/wp-api/v1/search",
@@ -531,12 +531,6 @@ async def fetch_source_streams(
       if p.get("type") not in expected_types:
         continue
 
-      post_title_norm = normalize_text(p.get("title", ""))
-      post_words = set(re.findall(r"[a-z0-9]+", post_title_norm))
-      hits = len(title_keywords & post_words) if title_keywords else 0
-      if title_keywords and hits == 0:
-        continue
-
       rel_date = str(p.get("release_date", ""))
       year_match = bool(year and year in rel_date)
       has_other_year = bool(
@@ -545,8 +539,11 @@ async def fetch_source_streams(
       if content_type == "movie" and has_other_year:
         continue
 
+      post_words = set(re.findall(r"[a-z0-9]+", normalize_text(p.get("title", ""))))
+      hits = len(title_keywords & post_words) if title_keywords else 0
+
       seen_ids.add(pid)
-      score = (1 if year_match else 0, hits)
+      score = (1 if year_match else 0, 1 if hits > 0 else 0, hits)
       candidates.append((score, p))
 
   candidates.sort(key=lambda x: x[0], reverse=True)
@@ -557,7 +554,7 @@ async def fetch_source_streams(
 
   player_headers = get_source_headers(source, with_auth=True)
 
-  for chosen in ordered_candidates[:3]:
+  for chosen in ordered_candidates[:5]:
     post_id = chosen.get("_id")
     target_id = post_id
 
@@ -1053,7 +1050,8 @@ async def fetch_seriesmetro_streams(
       if clean_url in seen_urls:
         continue
 
-      url_tokens = set(re.findall(r"[a-z0-9]+", url_lower.split("/pelicula/")[-1].split("/serie/")[-1].split("/capitulo/")[-1]))
+      slug_part = re.split(r"/(?:pelicula|serie|series|anime|animes|capitulo)/", url_lower)[-1]
+      url_tokens = set(re.findall(r"[a-z0-9]+", slug_part))
       hits = len(title_keywords & url_tokens) if title_keywords else sum(1 for w in slug_words if w in url_lower)
       if hits == 0:
         continue
@@ -1081,6 +1079,27 @@ async def fetch_seriesmetro_streams(
     if page_resp.status_code != 200:
       continue
     page_html = page_resp.text
+
+    title_match = re.search(
+        r'<meta property=["\']og:title["\'] content=["\']([^"\']+)["\']',
+        page_html,
+    )
+    page_title = (
+        html_lib.unescape(title_match.group(1))
+        .replace(" - SERIESMETRO", "")
+        .replace(" | SeriesMetro", "")
+        if title_match
+        else title
+    )
+
+    page_title_words = extract_keywords([page_title])
+    if title_keywords and page_title_words and not (title_keywords & page_title_words):
+      continue
+
+    if content_type == "movie" and year:
+      years_in_title = set(re.findall(r"\b(19|20)\d{2}\b", normalize_text(page_title)))
+      if years_in_title and year not in years_in_title:
+        continue
 
     already_on_ep = False
     if content_type == "series":
@@ -1114,17 +1133,17 @@ async def fetch_seriesmetro_streams(
           continue
         page_html = page_resp.text
 
-    title_match = re.search(
-        r'<meta property=["\']og:title["\'] content=["\']([^"\']+)["\']',
-        page_html,
-    )
-    page_title = (
-        html_lib.unescape(title_match.group(1))
-        .replace(" - SERIESMETRO", "")
-        .replace(" | SeriesMetro", "")
-        if title_match
-        else title
-    )
+        title_match = re.search(
+            r'<meta property=["\']og:title["\'] content=["\']([^"\']+)["\']',
+            page_html,
+        )
+        page_title = (
+            html_lib.unescape(title_match.group(1))
+            .replace(" - SERIESMETRO", "")
+            .replace(" | SeriesMetro", "")
+            if title_match
+            else title
+        )
 
     trembed_raw = re.findall(
         r'(?:src|data-src)=["\']([^"\']*\?trembed=[^"\']*)["\']',
