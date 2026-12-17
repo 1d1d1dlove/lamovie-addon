@@ -61,7 +61,7 @@ def root():
 def get_manifest():
   return {
       "id": "org.carol.lamovie",
-      "version": "1.2.0",
+      "version": "1.2.1",
       "name": "LaMovie Latino",
       "description": (
           "Streams directos desde LaMovie, Hackstore y Hackstore.is (Vimeos"
@@ -409,9 +409,9 @@ async def fetch_hackstore_is_streams(
   seen_urls = set()
 
   if content_type == "movie":
-    path_pattern = r'https://hackstore\.is/peliculas/[a-zA-Z0-9\-]+/?'
+    path_pattern = r"https://hackstore\.is/peliculas/[a-zA-Z0-9\-]+/?"
   else:
-    path_pattern = r'https://hackstore\.is/(?:series|animes)/[a-zA-Z0-9\-]+/?'
+    path_pattern = r"https://hackstore\.is/(?:series|animes)/[a-zA-Z0-9\-]+/?"
 
   for q in queries[:3]:
     try:
@@ -425,11 +425,19 @@ async def fetch_hackstore_is_streams(
       continue
     if r.status_code != 200:
       continue
+
+    slug_words = [
+        w.lower() for w in re.findall(r"[a-zA-Z0-9]+", q) if len(w) >= 3
+    ]
     for url in re.findall(path_pattern, r.text):
       clean_url = url.rstrip("/") + "/"
-      if clean_url not in seen_urls:
-        seen_urls.add(clean_url)
-        candidates.append(clean_url)
+      url_lower = clean_url.lower()
+      if clean_url in seen_urls:
+        continue
+      if slug_words and not any(w in url_lower for w in slug_words):
+        continue
+      seen_urls.add(clean_url)
+      candidates.append(clean_url)
     if candidates:
       break
 
@@ -508,7 +516,7 @@ async def fetch_hackstore_is_streams(
         continue
 
       vimeos_match = re.search(
-          r'https://vimeos\.net/embed-[a-zA-Z0-9]+\.html', play_resp.text
+          r"https://vimeos\.net/embed-[a-zA-Z0-9]+\.html", play_resp.text
       )
       if not vimeos_match:
         continue
