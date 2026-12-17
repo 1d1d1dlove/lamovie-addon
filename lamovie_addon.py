@@ -124,7 +124,7 @@ def root():
 def make_manifest(addon_id: str, name: str, description: str):
   return {
       "id": addon_id,
-      "version": "2.7.1",
+      "version": "2.7.2",
       "name": name,
       "description": description,
       "resources": ["stream"],
@@ -726,7 +726,7 @@ async def extract_streamtape_mp4(client: httpx.AsyncClient, embed_url: str):
 
   html = resp.text
   match = re.search(
-      r"getElementById\(['\"](?:robotlink|norobotlink|ideoooolink)['\"]\)\.innerHTML\s*=\s*['\"]([^'\"]+)['\"]\s*\+\s*\(['\"]([^'\"]+)['\"]\)(?:\.substring\((\d+)\))?",
+      r"getElementById\(['\"](?:robotlink|norobotlink|ideoooolink)['\"]\)\.innerHTML\s*=\s*['\"]([^'\"]+)['\"]\s*\+\s*\(['\"]([^'\"]+)['\"]\)((?:\.substring\(\d+\))+)?",
       html,
   )
   if not match:
@@ -734,13 +734,19 @@ async def extract_streamtape_mp4(client: httpx.AsyncClient, embed_url: str):
 
   base_part = match.group(1)
   token_part = match.group(2)
-  sub = int(match.group(3)) if match.group(3) else 0
-  if sub:
-    token_part = token_part[sub:]
+  subs = match.group(3) or ""
+  for s in re.findall(r"\.substring\((\d+)\)", subs):
+    token_part = token_part[int(s):]
 
   url = f"{base_part}{token_part}&stream=1"
   if url.startswith("//"):
     url = "https:" + url
+
+  # Corrige dominios rotos por concatenación (ej. streamtape.codm) y valida /get_video
+  parsed = urlparse(url)
+  if "streamtape." not in parsed.netloc or "/get_video" not in parsed.path:
+    return None
+  url = url.replace(f"{parsed.scheme}://{parsed.netloc}", "https://streamtape.com", 1)
   return url
 
 
