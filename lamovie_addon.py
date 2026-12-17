@@ -130,7 +130,7 @@ def root():
 def make_manifest(addon_id: str, name: str, description: str):
   return {
       "id": addon_id,
-      "version": "2.9.1",
+      "version": "2.9.2",
       "name": name,
       "description": description,
       "resources": ["stream"],
@@ -1003,7 +1003,7 @@ async def fetch_seriesmetro_streams(
   if content_type == "movie":
     path_pattern = r"https://www3\.seriesmetro\.net/pelicula/[a-zA-Z0-9\-]+/?"
   else:
-    path_pattern = r"https://www3\.seriesmetro\.net/(?:serie|series|anime|animes)/[a-zA-Z0-9\-]+/?"
+    path_pattern = r"https://www3\.seriesmetro\.net/(?:serie|series|anime|animes|capitulo)/[a-zA-Z0-9\-]+/?"
 
   search_queries = list(queries)
   if title not in search_queries:
@@ -1059,30 +1059,38 @@ async def fetch_seriesmetro_streams(
       continue
     page_html = page_resp.text
 
+    # Si es serie y cayó directo en un /capitulo/ que ya coincide con temporada y capítulo, no necesita buscar otro enlace
+    already_on_ep = False
     if content_type == "series":
-      ep_patterns = [
-          rf'href=["\'](https://www3\.seriesmetro\.net/[^"\']*{season}x0?{episode}[^"\']*)["\']',
-          rf'href=["\'](https://www3\.seriesmetro\.net/[^"\']*temporada-{season}[^"\']*episodio-0?{episode}[^"\']*)["\']',
-          rf'href=["\'](https://www3\.seriesmetro\.net/[^"\']*capitulo-{season}x0?{episode}[^"\']*)["\']',
-      ]
-      ep_url = None
-      for pat in ep_patterns:
-        m = re.search(pat, page_html, re.IGNORECASE)
-        if m:
-          ep_url = html_lib.unescape(m.group(1))
-          break
-      if not ep_url:
-        continue
-      target_url = ep_url
-      try:
-        page_resp = await client.get(
-            target_url, headers=html_headers, follow_redirects=True
-        )
-      except Exception:
-        continue
-      if page_resp.status_code != 200:
-        continue
-      page_html = page_resp.text
+      if "/capitulo/" in target_url.lower():
+        if re.search(rf"temporada-{season}-capitulo-{episode}\b", target_url.lower()):
+          already_on_ep = True
+
+      if not already_on_ep:
+        ep_patterns = [
+            rf'href=["\'](https://www3\.seriesmetro\.net/capitulo/[^"\']*temporada-{season}-capitulo-{episode}/?)["\']',
+            rf'href=["\'](https://www3\.seriesmetro\.net/[^"\']*{season}x0?{episode}[^"\']*)["\']',
+            rf'href=["\'](https://www3\.seriesmetro\.net/[^"\']*temporada-{season}[^"\']*episodio-0?{episode}[^"\']*)["\']',
+            rf'href=["\'](https://www3\.seriesmetro\.net/[^"\']*capitulo-{season}x0?{episode}[^"\']*)["\']',
+        ]
+        ep_url = None
+        for pat in ep_patterns:
+          m = re.search(pat, page_html, re.IGNORECASE)
+          if m:
+            ep_url = html_lib.unescape(m.group(1))
+            break
+        if not ep_url:
+          continue
+        target_url = ep_url
+        try:
+          page_resp = await client.get(
+              target_url, headers=html_headers, follow_redirects=True
+          )
+        except Exception:
+          continue
+        if page_resp.status_code != 200:
+          continue
+        page_html = page_resp.text
 
     title_match = re.search(
         r'<meta property=["\']og:title["\'] content=["\']([^"\']+)["\']',
@@ -1096,7 +1104,6 @@ async def fetch_seriesmetro_streams(
         else title
     )
 
-    # Extraer enlaces ?trembed=... del HTML (src o data-src)
     trembed_raw = re.findall(
         r'(?:src|data-src)=["\']([^"\']*\?trembed=[^"\']*)["\']',
         page_html,
@@ -1108,7 +1115,6 @@ async def fetch_seriesmetro_streams(
       if full_u not in trembed_urls:
         trembed_urls.append(full_u)
 
-    # Detectar etiqueta de idioma por índice (#options-0 -> Latino, #options-1 -> Castellano, #options-2 -> VOSE)
     option_labels = {}
     for idx_str, label_raw in re.findall(
         r'href=["\']#options-(\d+)["\'][^>]*>(.*?)</a>',
