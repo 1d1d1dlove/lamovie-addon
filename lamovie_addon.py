@@ -1,5 +1,4 @@
 import asyncio
-import base64
 import html as html_lib
 import json
 import re
@@ -63,14 +62,9 @@ def get_source_headers(source: dict, with_auth: bool = False):
   return headers
 
 
-def not_found_stream(source_name: str):
-  return [
-      {
-          "name": f"{source_name}\nNo encontrado",
-          "title": f"No se encontró en {source_name}",
-          "externalUrl": "https://stremio.com",
-      }
-  ]
+def not_found_stream(source_name: str = ""):
+  # Devuelve lista vacía para que las fuentes sin resultados desaparezcan directamente
+  return []
 
 
 def unpack_js_packer(html: str) -> str:
@@ -116,8 +110,9 @@ def build_proxy_url(base_url: str, target_url: str, referer: str) -> str:
 def root():
   return {
       "status": "ok",
+      "version": "3.0.0",
       "addons": {
-          "Todos (ordenado)": "/all/manifest.json",
+          "Todos (independiente)": "/all/manifest.json",
           "LaMovie": "/lamovie/manifest.json",
           "Hackstore.mx": "/hackstore/manifest.json",
           "Hackstore.is": "/hackstore-is/manifest.json",
@@ -130,7 +125,7 @@ def root():
 def make_manifest(addon_id: str, name: str, description: str):
   return {
       "id": addon_id,
-      "version": "2.9.2",
+      "version": "3.0.0",
       "name": name,
       "description": description,
       "resources": ["stream"],
@@ -228,7 +223,7 @@ def manifest_all():
   return make_manifest(
       "org.carol.all",
       "Latino All-in-One",
-      "LaMovie, Hackstore.mx, Hackstore.is, DoramasFlix y SeriesMetro en paralelo",
+      "LaMovie, Hackstore.mx, Hackstore.is, DoramasFlix y SeriesMetro (solo disponibles)",
   )
 
 
@@ -314,9 +309,9 @@ async def get_wikidata_titles(
         "https://query.wikidata.org/sparql",
         params={"query": sparql, "format": "json"},
         headers={
-            "User-Agent": "LaMovieAddon/2.9 (https://lamovie-addon.onrender.com)"
+            "User-Agent": "LaMovieAddon/3.0 (https://lamovie-addon.onrender.com)"
         },
-        timeout=12.0,
+        timeout=6.0,
     )
     if resp.status_code == 200:
       for b in resp.json().get("results", {}).get("bindings", []):
@@ -349,6 +344,7 @@ async def get_spanish_titles(
               "q": text,
           },
           headers={"User-Agent": USER_AGENT},
+          timeout=5.0,
       )
       if resp.status_code == 200:
         data = resp.json()
@@ -362,23 +358,13 @@ async def get_spanish_titles(
       resp = await client.get(
           "https://api.mymemory.translated.net/get",
           params={"q": text, "langpair": "en|es"},
+          timeout=5.0,
       )
       if resp.status_code == 200:
         translated = (
             resp.json().get("responseData", {}).get("translatedText", "")
         )
         add_title(translated)
-    except Exception:
-      pass
-
-  if not titles:
-    try:
-      resp = await client.get(
-          f"https://lingva.ml/api/v1/en/es/{quote(text)}",
-          headers={"User-Agent": USER_AGENT},
-      )
-      if resp.status_code == 200:
-        add_title(resp.json().get("translation", ""))
     except Exception:
       pass
 
@@ -508,7 +494,7 @@ async def fetch_source_streams(
   candidates = []
   seen_ids = set()
 
-  for q in queries:
+  for q in queries[:4]:
     try:
       search_resp = await client.get(
           f"{source['base_url']}/wp-api/v1/search",
@@ -538,7 +524,7 @@ async def fetch_source_streams(
 
   player_headers = get_source_headers(source, with_auth=True)
 
-  for chosen in candidates[:5]:
+  for chosen in candidates[:4]:
     post_id = chosen.get("_id")
     target_id = post_id
 
@@ -636,7 +622,7 @@ async def fetch_hackstore_is_streams(
 
   search_queries = [title] + [q for q in queries if q != title]
 
-  for q in search_queries[:5]:
+  for q in search_queries[:4]:
     try:
       r = await client.get(
           f"{base_url}/",
@@ -679,7 +665,7 @@ async def fetch_hackstore_is_streams(
   scored_candidates.sort(key=lambda x: x[0], reverse=True)
   candidates = [u for _, u in scored_candidates]
 
-  for page_url in candidates[:5]:
+  for page_url in candidates[:4]:
     target_url = page_url
     try:
       page_resp = await client.get(
@@ -908,7 +894,7 @@ async def fetch_doramasflix_streams(
 
   skip_domains = ("primeload.co", "voe.sx", "bysefujedu.com")
 
-  for slug in candidate_slugs:
+  for slug in candidate_slugs[:8]:
     ep_url = f"{base_url}/capitulos/{slug}-{season}x{episode}"
     try:
       r = await client.get(ep_url, headers=headers, follow_redirects=True)
@@ -928,45 +914,41 @@ async def fetch_doramasflix_streams(
     if not short_links:
       continue
 
-    for _ in range(2):
-      for s_url in short_links:
+    for s_url in short_links:
+      try:
+        iframe_url = await resolve_embedshortener(client, s_url)
+      except Exception:
+        continue
+      if not iframe_url or any(d in iframe_url for d in skip_domains):
+        continue
+
+      if "streamtape.com" in iframe_url:
         try:
-          iframe_url = await resolve_embedshortener(client, s_url)
+          mp4_url = await extract_streamtape_mp4(client, iframe_url)
         except Exception:
           continue
-        if not iframe_url or any(d in iframe_url for d in skip_domains):
+        if mp4_url:
+          found_streams.append({
+              "name": "DoramasFlix\nStreamtape",
+              "title": f"{title} {season}x{episode} • DoramasFlix",
+              "url": mp4_url,
+              "behaviorHints": {"notWebReady": False},
+          })
+      else:
+        try:
+          hls_url = await extract_streamwish_hls(client, iframe_url, f"{base_url}/")
+        except Exception:
           continue
-
-        if "streamtape.com" in iframe_url:
-          try:
-            mp4_url = await extract_streamtape_mp4(client, iframe_url)
-          except Exception:
-            continue
-          if mp4_url:
-            found_streams.append({
-                "name": "DoramasFlix\nStreamtape",
-                "title": f"{title} {season}x{episode} • DoramasFlix",
-                "url": mp4_url,
-                "behaviorHints": {"notWebReady": False},
-            })
-        else:
-          try:
-            hls_url = await extract_streamwish_hls(client, iframe_url, f"{base_url}/")
-          except Exception:
-            continue
-          if hls_url:
-            parsed = urlparse(iframe_url)
-            ref = f"{parsed.scheme}://{parsed.netloc}/"
-            proxied = build_proxy_url(proxy_base_url, hls_url, ref)
-            found_streams.append({
-                "name": "DoramasFlix\nStreamwish",
-                "title": f"{title} {season}x{episode} • DoramasFlix (HLS Proxy)",
-                "url": proxied,
-                "behaviorHints": {"notWebReady": False},
-            })
-
-      if found_streams:
-        break
+        if hls_url:
+          parsed = urlparse(iframe_url)
+          ref = f"{parsed.scheme}://{parsed.netloc}/"
+          proxied = build_proxy_url(proxy_base_url, hls_url, ref)
+          found_streams.append({
+              "name": "DoramasFlix\nStreamwish",
+              "title": f"{title} {season}x{episode} • DoramasFlix (HLS Proxy)",
+              "url": proxied,
+              "behaviorHints": {"notWebReady": False},
+          })
 
     if found_streams:
       break
@@ -1009,7 +991,7 @@ async def fetch_seriesmetro_streams(
   if title not in search_queries:
     search_queries.append(title)
 
-  for q in search_queries[:5]:
+  for q in search_queries[:4]:
     try:
       r = await client.get(
           f"{base_url}/",
@@ -1047,7 +1029,7 @@ async def fetch_seriesmetro_streams(
   scored_candidates.sort(key=lambda x: x[0], reverse=True)
   candidates = [u for _, u in scored_candidates]
 
-  for page_url in candidates[:5]:
+  for page_url in candidates[:4]:
     target_url = page_url
     try:
       page_resp = await client.get(
@@ -1059,7 +1041,6 @@ async def fetch_seriesmetro_streams(
       continue
     page_html = page_resp.text
 
-    # Si es serie y cayó directo en un /capitulo/ que ya coincide con temporada y capítulo, no necesita buscar otro enlace
     already_on_ep = False
     if content_type == "series":
       if "/capitulo/" in target_url.lower():
@@ -1181,44 +1162,7 @@ async def fetch_seriesmetro_streams(
   return found_streams
 
 
-# ---------------- ENDPOINT DEBUG DORAMASFLIX ----------------
-
-
-@app.get("/debug/doramasflix/{slug}/{season}/{episode}")
-async def debug_doramasflix(slug: str, season: int, episode: int):
-  base_url = "https://doramasflix.io"
-  ep_url = f"{base_url}/capitulos/{slug}-{season}x{episode}"
-  headers = {"User-Agent": USER_AGENT, "Referer": f"{base_url}/"}
-  skip_domains = ("primeload.co", "voe.sx", "bysefujedu.com")
-  async with httpx.AsyncClient(timeout=20.0) as client:
-    r = await client.get(ep_url, headers=headers, follow_redirects=True)
-    short_links = list(
-        dict.fromkeys(
-            re.findall(
-                r"https://embedshortener\.co/e/[A-Za-z0-9\-_\.]+",
-                r.text.replace("\\/", "/"),
-            )
-        )
-    )
-    results = []
-    for s_url in short_links:
-      iframe_url = await resolve_embedshortener(client, s_url)
-      video_url = None
-      if iframe_url and not any(d in iframe_url for d in skip_domains):
-        if "streamtape.com" in iframe_url:
-          video_url = await extract_streamtape_mp4(client, iframe_url)
-        else:
-          video_url = await extract_streamwish_hls(client, iframe_url, f"{base_url}/")
-      results.append({"iframe_url": iframe_url, "video_url": video_url})
-    return {
-        "ep_url": ep_url,
-        "status": r.status_code,
-        "short_links_found": len(short_links),
-        "results": results,
-    }
-
-
-# ---------------- ENDPOINT UNIFICADO (EN PARALELO Y ORDENADO) ----------------
+# ---------------- ENDPOINT UNIFICADO (SIN BLOQUEO POR FUENTES LENTAS) ----------------
 
 
 @app.get("/all/stream/{content_type}/{content_id}.json")
@@ -1229,91 +1173,87 @@ async def stream_all(request: Request, content_type: str, content_id: str):
   episode = int(parts[2]) if len(parts) > 2 else 0
   proxy_base_url = str(request.base_url).rstrip("/")
 
-  async with httpx.AsyncClient(timeout=25.0) as client:
+  async with httpx.AsyncClient(timeout=12.0) as client:
     title, year = await get_imdb_meta(client, content_type, imdb_id)
     if not title:
-      return {
-          "streams": (
-              not_found_stream("LaMovie")
-              + not_found_stream("Hackstore.mx")
-              + not_found_stream("Hackstore.is")
-              + not_found_stream("DoramasFlix")
-              + not_found_stream("SeriesMetro")
-          )
-      }
+      return {"streams": []}
 
     _, queries = await build_queries(client, imdb_id, title)
 
-    (
-        res_lamovie,
-        res_hackstore,
-        res_hackstore_is,
-        res_doramas,
-        res_seriesmetro,
-    ) = await asyncio.gather(
-        fetch_source_streams(
-            client,
-            WP_SOURCES["lamovie"],
-            content_type,
-            title,
-            year,
-            queries,
-            season,
-            episode,
+    async def run_with_limit(coro, limit_sec: float = 8.0):
+      try:
+        res = await asyncio.wait_for(coro, timeout=limit_sec)
+        return res if isinstance(res, list) else []
+      except Exception:
+        return []
+
+    results = await asyncio.gather(
+        run_with_limit(
+            fetch_source_streams(
+                client,
+                WP_SOURCES["lamovie"],
+                content_type,
+                title,
+                year,
+                queries,
+                season,
+                episode,
+            ),
+            8.0,
         ),
-        fetch_source_streams(
-            client,
-            WP_SOURCES["hackstore"],
-            content_type,
-            title,
-            year,
-            queries,
-            season,
-            episode,
+        run_with_limit(
+            fetch_source_streams(
+                client,
+                WP_SOURCES["hackstore"],
+                content_type,
+                title,
+                year,
+                queries,
+                season,
+                episode,
+            ),
+            8.0,
         ),
-        fetch_hackstore_is_streams(
-            client, content_type, title, year, queries, season, episode
+        run_with_limit(
+            fetch_hackstore_is_streams(
+                client, content_type, title, year, queries, season, episode
+            ),
+            8.0,
         ),
-        fetch_doramasflix_streams(
-            client,
-            imdb_id,
-            content_type,
-            title,
-            year,
-            queries,
-            season,
-            episode,
-            proxy_base_url,
+        run_with_limit(
+            fetch_doramasflix_streams(
+                client,
+                imdb_id,
+                content_type,
+                title,
+                year,
+                queries,
+                season,
+                episode,
+                proxy_base_url,
+            ),
+            9.0,
         ),
-        fetch_seriesmetro_streams(
-            client,
-            content_type,
-            title,
-            year,
-            queries,
-            season,
-            episode,
-            proxy_base_url,
+        run_with_limit(
+            fetch_seriesmetro_streams(
+                client,
+                content_type,
+                title,
+                year,
+                queries,
+                season,
+                episode,
+                proxy_base_url,
+            ),
+            9.0,
         ),
-        return_exceptions=True,
     )
 
-    available = []
-    missing = []
+    streams = []
+    for res in results:
+      streams.extend(res)
 
-    for name, res in (
-        ("LaMovie", res_lamovie),
-        ("Hackstore.mx", res_hackstore),
-        ("Hackstore.is", res_hackstore_is),
-        ("DoramasFlix", res_doramas),
-        ("SeriesMetro", res_seriesmetro),
-    ):
-      if isinstance(res, list) and res:
-        available.extend(res)
-      else:
-        missing.extend(not_found_stream(name))
-
-    return {"streams": available + missing}
+    return {"streams": streams}
 
 
 # ---------------- ENDPOINTS STREAM SEPARADOS ----------------
@@ -1327,10 +1267,10 @@ async def stream_lamovie(content_type: str, content_id: str):
   season = int(parts[1]) if len(parts) > 1 else 0
   episode = int(parts[2]) if len(parts) > 2 else 0
 
-  async with httpx.AsyncClient(timeout=20.0) as client:
+  async with httpx.AsyncClient(timeout=18.0) as client:
     title, year = await get_imdb_meta(client, content_type, imdb_id)
     if not title:
-      return {"streams": not_found_stream("LaMovie")}
+      return {"streams": []}
     _, queries = await build_queries(client, imdb_id, title)
     streams = await fetch_source_streams(
         client,
@@ -1342,8 +1282,6 @@ async def stream_lamovie(content_type: str, content_id: str):
         season,
         episode,
     )
-    if not streams:
-      return {"streams": not_found_stream("LaMovie")}
     return {"streams": streams}
 
 
@@ -1354,10 +1292,10 @@ async def stream_hackstore(content_type: str, content_id: str):
   season = int(parts[1]) if len(parts) > 1 else 0
   episode = int(parts[2]) if len(parts) > 2 else 0
 
-  async with httpx.AsyncClient(timeout=20.0) as client:
+  async with httpx.AsyncClient(timeout=18.0) as client:
     title, year = await get_imdb_meta(client, content_type, imdb_id)
     if not title:
-      return {"streams": not_found_stream("Hackstore.mx")}
+      return {"streams": []}
     _, queries = await build_queries(client, imdb_id, title)
     streams = await fetch_source_streams(
         client,
@@ -1369,8 +1307,6 @@ async def stream_hackstore(content_type: str, content_id: str):
         season,
         episode,
     )
-    if not streams:
-      return {"streams": not_found_stream("Hackstore.mx")}
     return {"streams": streams}
 
 
@@ -1381,16 +1317,14 @@ async def stream_hackstore_is(content_type: str, content_id: str):
   season = int(parts[1]) if len(parts) > 1 else 0
   episode = int(parts[2]) if len(parts) > 2 else 0
 
-  async with httpx.AsyncClient(timeout=20.0) as client:
+  async with httpx.AsyncClient(timeout=18.0) as client:
     title, year = await get_imdb_meta(client, content_type, imdb_id)
     if not title:
-      return {"streams": not_found_stream("Hackstore.is")}
+      return {"streams": []}
     _, queries = await build_queries(client, imdb_id, title)
     streams = await fetch_hackstore_is_streams(
         client, content_type, title, year, queries, season, episode
     )
-    if not streams:
-      return {"streams": not_found_stream("Hackstore.is")}
     return {"streams": streams}
 
 
@@ -1402,10 +1336,10 @@ async def stream_doramasflix(request: Request, content_type: str, content_id: st
   episode = int(parts[2]) if len(parts) > 2 else 0
   proxy_base_url = str(request.base_url).rstrip("/")
 
-  async with httpx.AsyncClient(timeout=25.0) as client:
+  async with httpx.AsyncClient(timeout=20.0) as client:
     title, year = await get_imdb_meta(client, content_type, imdb_id)
     if not title:
-      return {"streams": not_found_stream("DoramasFlix")}
+      return {"streams": []}
     _, queries = await build_queries(client, imdb_id, title)
     streams = await fetch_doramasflix_streams(
         client,
@@ -1418,8 +1352,6 @@ async def stream_doramasflix(request: Request, content_type: str, content_id: st
         episode,
         proxy_base_url,
     )
-    if not streams:
-      return {"streams": not_found_stream("DoramasFlix")}
     return {"streams": streams}
 
 
@@ -1431,10 +1363,10 @@ async def stream_seriesmetro(request: Request, content_type: str, content_id: st
   episode = int(parts[2]) if len(parts) > 2 else 0
   proxy_base_url = str(request.base_url).rstrip("/")
 
-  async with httpx.AsyncClient(timeout=25.0) as client:
+  async with httpx.AsyncClient(timeout=20.0) as client:
     title, year = await get_imdb_meta(client, content_type, imdb_id)
     if not title:
-      return {"streams": not_found_stream("SeriesMetro")}
+      return {"streams": []}
     _, queries = await build_queries(client, imdb_id, title)
     streams = await fetch_seriesmetro_streams(
         client,
@@ -1446,6 +1378,4 @@ async def stream_seriesmetro(request: Request, content_type: str, content_id: st
         episode,
         proxy_base_url,
     )
-    if not streams:
-      return {"streams": not_found_stream("SeriesMetro")}
     return {"streams": streams}
