@@ -56,21 +56,41 @@ async def get_imdb_meta(client: httpx.AsyncClient, content_type: str, imdb_id: s
 
 
 async def translate_to_spanish(client: httpx.AsyncClient, text: str):
+    # Intento 1: Google Translate
     try:
         resp = await client.get(
             "https://translate.googleapis.com/translate_a/single",
             params={"client": "gtx", "sl": "en", "tl": "es", "dt": "t", "q": text},
+            headers={"User-Agent": USER_AGENT},
         )
         if resp.status_code == 200:
             data = resp.json()
-            translated = "".join(part[0] for part in data[0] if part[0])
-            return translated.strip()
+            translated = "".join(part[0] for part in data[0] if part[0]).strip()
+            if translated and translated.lower() != text.lower():
+                return translated
     except Exception:
         pass
+
+    # Intento 2: MyMemory (respaldo si Google bloquea la IP de Render)
+    try:
+        resp = await client.get(
+            "https://api.mymemory.translated.net/get",
+            params={"q": text, "langpair": "en|es"},
+        )
+        if resp.status_code == 200:
+            translated = (
+                resp.json().get("responseData", {}).get("translatedText", "").strip()
+            )
+            if translated and translated.lower() != text.lower():
+                return translated
+    except Exception:
+        pass
+
     return None
 
 
 async def extract_vimeos_hls(client: httpx.AsyncClient, embed_url: str):
+    embed_url = embed_url.replace("\\/", "/")
     headers = {
         "Referer": "https://lamovie.org/",
         "User-Agent": USER_AGENT,
@@ -118,6 +138,66 @@ async def extract_vimeos_hls(client: httpx.AsyncClient, embed_url: str):
     return guard_data.get("url"), guard_data.get("credential")
 
 
+async def build_queries(client: httpx.AsyncClient, title: str):
+    spanish_title = await translate_to_spanish(client, title)
+
+    raw_queries = []
+    if spanish_title:
+        raw_queries.append(spanish_title)
+    raw_queries.append(title)
+
+    queries = []
+    for t in raw_queries:
+        if t and t not in queries:
+            queries.append(t)
+        if ":" in t:
+            for chunk in (t.split(":")[0].strip(), t.split(":")[-1].strip()):
+                if chunk and chunk not in queries:
+                    queries.append(chunk)
+        clean_t = re.sub(r"[^a-zA-Z0-9áéíóúÁÉÍÓÚñÑ\s]", " ", t).strip()
+        if clean_t and clean_t not in queries:
+            queries.append(clean_t)
+
+    return spanish_title, queries
+
+
+@app.get("/debug/{content_type}/{content_id}")
+async def debug_lookup(content_type: str, content_id: str):
+    imdb_id = content_id.split(":")[0]
+    async with httpx.AsyncClient(timeout=15.0) as client:
+        title, year = await get_imdb_meta(client, content_type, imdb_id)
+        if not title:
+            return {"error": "No se encontro metadata en Cinemeta"}
+        spanish_title, queries = await build_queries(client, title)
+        found = {}
+        for q in queries:
+            r = await client.get(
+                "https://lamovie.org/wp-api/v1/search",
+                params={"postType": "any", "q": q, "postsPerPage": 10},
+                headers=LAMOVIE_HEADERS,
+            )
+            if r.status_code == 200:
+                posts = r.json().get("data", {}).get("posts", [])
+                found[q] = [
+                    {
+                        "_id": p.get("_id"),
+                        "title": p.get("title"),
+                        "type": p.get("type"),
+                        "release_date": p.get("release_date"),
+                    }
+                    for p in posts
+                ]
+            else:
+                found[q] = f"HTTP {r.status_code}"
+        return {
+            "imdb_title": title,
+            "year": year,
+            "spanish_title": spanish_title,
+            "queries": queries,
+            "results": found,
+        }
+
+
 @app.get("/stream/{content_type}/{content_id}.json")
 async def get_streams(content_type: str, content_id: str):
     parts = content_id.split(":")
@@ -132,25 +212,7 @@ async def get_streams(content_type: str, content_id: str):
         if not title:
             return {"streams": []}
 
-        spanish_title = await translate_to_spanish(client, title)
-
-        # Priorizar siempre la búsqueda en español primero
-        raw_queries = []
-        if spanish_title:
-            raw_queries.append(spanish_title)
-        raw_queries.append(title)
-
-        queries = []
-        for t in raw_queries:
-            if t and t not in queries:
-                queries.append(t)
-            if ":" in t:
-                for chunk in (t.split(":")[0].strip(), t.split(":")[-1].strip()):
-                    if chunk and chunk not in queries:
-                        queries.append(chunk)
-            clean_t = re.sub(r"[^a-zA-Z0-9áéíóúÁÉÍÓÚñÑ\s]", " ", t).strip()
-            if clean_t and clean_t not in queries:
-                queries.append(clean_t)
+        _, queries = await build_queries(client, title)
 
         expected_type = "movies" if content_type == "movie" else "tvshows"
         candidates = []
@@ -198,7 +260,7 @@ async def get_streams(content_type: str, content_id: str):
 
             embeds = player_resp.json().get("data", {}).get("embeds", [])
             for embed in embeds:
-                embed_url = embed.get("url", "")
+                embed_url = embed.get("url", "").replace("\\/", "/")
                 if "vimeos.net" not in embed_url:
                     continue
                 if content_type == "series":
