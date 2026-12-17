@@ -68,6 +68,36 @@ def not_found_stream(source_name: str):
   ]
 
 
+def unpack_js_packer(html: str) -> str:
+  """Desempaqueta eval(function(p,a,c,k,e,d)...) típico de Streamwish/Filemoon."""
+  match = re.search(
+      r"eval\(function\(p,a,c,k,e,d\)\{.*?\}\('(.*?)',(\d+),(\d+),'(.*?)'\.split\('\|'\)",
+      html,
+      re.DOTALL,
+  )
+  if not match:
+    return ""
+
+  p, a, c, k = match.group(1), int(match.group(2)), int(match.group(3)), match.group(4).split("|")
+
+  def base_encode(num: int, base: int) -> str:
+    chars = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    if num == 0:
+      return "0"
+    res = ""
+    while num > 0:
+      num, rem = divmod(num, base)
+      res = chars[rem] + res
+    return res
+
+  d = {}
+  for i in range(c - 1, -1, -1):
+    key = base_encode(i, a)
+    d[key] = k[i] if i < len(k) and k[i] else key
+
+  return re.sub(r"\b\w+\b", lambda m: d.get(m.group(0), m.group(0)), p)
+
+
 @app.get("/")
 def root():
   return {
@@ -85,7 +115,7 @@ def root():
 def make_manifest(addon_id: str, name: str, description: str):
   return {
       "id": addon_id,
-      "version": "2.3.0",
+      "version": "2.4.0",
       "name": name,
       "description": description,
       "resources": ["stream"],
@@ -140,7 +170,7 @@ def manifest_doramasflix():
   return make_manifest(
       "org.carol.doramasflix",
       "DoramasFlix Latino",
-      "Streams directos desde DoramasFlix (VOE / Streamtape)",
+      "Streams directos desde DoramasFlix (Streamwish / Streamtape / VOE)",
   )
 
 
@@ -180,7 +210,7 @@ async def get_spanish_titles(
         "https://query.wikidata.org/sparql",
         params={"query": sparql, "format": "json"},
         headers={
-            "User-Agent": "LaMovieAddon/2.3 (https://lamovie-addon.onrender.com)"
+            "User-Agent": "LaMovieAddon/2.4 (https://lamovie-addon.onrender.com)"
         },
         timeout=12.0,
     )
@@ -641,7 +671,26 @@ async def fetch_hackstore_is_streams(
   return found_streams
 
 
-# ---------------- EXTRACTORES DORAMASFLIX (VOE + STREAMTAPE) ----------------
+# ---------------- EXTRACTORES DORAMASFLIX (STREAMWISH + STREAMTAPE + VOE) ----------------
+
+
+async def extract_streamwish_hls(client: httpx.AsyncClient, embed_url: str):
+  headers = {
+      "User-Agent": USER_AGENT,
+      "Referer": "https://doramasflix.io/",
+  }
+  resp = await client.get(embed_url, headers=headers, follow_redirects=True)
+  if resp.status_code != 200:
+    return None
+
+  unpacked = unpack_js_packer(resp.text)
+  search_space = unpacked if unpacked else resp.text
+
+  m3u8_match = re.search(r"https?://[^\s'\"<>]+\.m3u8[^\s'\"<>]*", search_space)
+  if m3u8_match:
+    return m3u8_match.group(0)
+
+  return None
 
 
 async def extract_streamtape_mp4(client: httpx.AsyncClient, embed_url: str):
@@ -792,19 +841,23 @@ async def fetch_doramasflix_streams(
       if not iframe_url:
         continue
 
-      if "voe.sx" in iframe_url:
+      # Streamwish (ghbrisk.com y mirrors)
+      if any(d in iframe_url for d in ("ghbrisk.com", "streamwish", "swdyu", "wishembed")):
         try:
-          hls_url = await extract_voe_hls(client, iframe_url)
+          hls_url = await extract_streamwish_hls(client, iframe_url)
         except Exception:
           continue
         if hls_url:
           found_streams.append({
-              "name": "DoramasFlix\nVOE",
-              "title": f"{title} {season}x{episode} • DoramasFlix (VOE)",
+              "name": "DoramasFlix\nStreamwish",
+              "title": f"{title} {season}x{episode} • DoramasFlix (HLS)",
               "url": hls_url,
-              "behaviorHints": {"notWebReady": False},
+              "behaviorHints": {
+                  "notWebReady": False,
+              },
           })
 
+      # Streamtape
       elif "streamtape.com" in iframe_url:
         try:
           mp4_url = await extract_streamtape_mp4(client, iframe_url)
@@ -818,13 +871,27 @@ async def fetch_doramasflix_streams(
               "behaviorHints": {"notWebReady": False},
           })
 
+      # VOE
+      elif "voe.sx" in iframe_url:
+        try:
+          hls_url = await extract_voe_hls(client, iframe_url)
+        except Exception:
+          continue
+        if hls_url:
+          found_streams.append({
+              "name": "DoramasFlix\nVOE",
+              "title": f"{title} {season}x{episode} • DoramasFlix (VOE)",
+              "url": hls_url,
+              "behaviorHints": {"notWebReady": False},
+          })
+
     if found_streams:
       break
 
   return found_streams
 
 
-# ---------------- ENDPOINTS DEBUG ----------------
+# ---------------- ENDPOINT DEBUG DORAMASFLIX ----------------
 
 
 @app.get("/debug/doramasflix/{slug}/{season}/{episode}")
@@ -846,7 +913,9 @@ async def debug_doramasflix(slug: str, season: int, episode: int):
     for s_url in short_links:
       iframe_url = await resolve_embedshortener(client, s_url)
       video_url = None
-      if iframe_url and "streamtape.com" in iframe_url:
+      if iframe_url and any(d in iframe_url for d in ("ghbrisk.com", "streamwish", "swdyu", "wishembed")):
+        video_url = await extract_streamwish_hls(client, iframe_url)
+      elif iframe_url and "streamtape.com" in iframe_url:
         video_url = await extract_streamtape_mp4(client, iframe_url)
       elif iframe_url and "voe.sx" in iframe_url:
         video_url = await extract_voe_hls(client, iframe_url)
@@ -857,32 +926,6 @@ async def debug_doramasflix(slug: str, season: int, episode: int):
         "short_links_found": len(short_links),
         "results": results,
     }
-
-
-@app.get("/debug/check")
-async def debug_check():
-  urls = [
-      "https://ghbrisk.com/e/udt9kqmvrie0",
-      "https://bysefujedu.com/e/uysvcx5f6v67",
-  ]
-  headers = {"User-Agent": USER_AGENT, "Referer": "https://doramasflix.io/"}
-  out = []
-  async with httpx.AsyncClient(timeout=20.0, follow_redirects=True) as client:
-    for u in urls:
-      try:
-        r = await client.get(u, headers=headers)
-        out.append({
-            "url": u,
-            "status": r.status_code,
-            "html_len": len(r.text),
-            "has_ddos_guard": "ddos-guard" in r.text.lower(),
-            "has_m3u8": ".m3u8" in r.text,
-            "has_eval": "eval(function(p,a,c,k,e,d)" in r.text,
-            "snippet": r.text[:400],
-        })
-      except Exception as e:
-        out.append({"url": u, "error": str(e)})
-  return out
 
 
 # ---------------- ENDPOINT UNIFICADO (EN PARALELO Y ORDENADO) ----------------
