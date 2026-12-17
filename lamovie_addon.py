@@ -56,74 +56,78 @@ async def get_imdb_meta(client: httpx.AsyncClient, content_type: str, imdb_id: s
     return meta.get("name"), str(meta.get("releaseInfo", ""))[:4]
 
 
-async def get_spanish_title(client: httpx.AsyncClient, imdb_id: str, text: str):
-    # Intento 1: Wikidata por ID de IMDb (título oficial en español, no bloquea Render)
+async def get_spanish_titles(client: httpx.AsyncClient, imdb_id: str, text: str):
+    titles = []
+
+    def add_title(t):
+        t = (t or "").strip()
+        if t and t.lower() != text.lower() and t not in titles:
+            titles.append(t)
+
+    # Intento 1: Wikidata por ID de IMDb (etiqueta principal + alias en español)
     try:
         sparql = f'''
-        SELECT ?label WHERE {{
+        SELECT DISTINCT ?name WHERE {{
           ?item wdt:P345 "{imdb_id}" .
-          ?item rdfs:label ?label .
-          FILTER(LANG(?label) = "es")
-        }} LIMIT 1
+          {{ ?item rdfs:label ?name . }} UNION {{ ?item skos:altLabel ?name . }}
+          FILTER(LANG(?name) = "es")
+        }} LIMIT 10
         '''
         resp = await client.get(
             "https://query.wikidata.org/sparql",
             params={"query": sparql, "format": "json"},
             headers={"User-Agent": "LaMovieAddon/1.0 (https://lamovie-addon.onrender.com)"},
+            timeout=12.0,
         )
         if resp.status_code == 200:
-            bindings = resp.json().get("results", {}).get("bindings", [])
-            if bindings:
-                es_label = bindings[0].get("label", {}).get("value", "").strip()
-                if es_label:
-                    return es_label
+            for b in resp.json().get("results", {}).get("bindings", []):
+                add_title(b.get("name", {}).get("value", ""))
     except Exception:
         pass
 
-    # Intento 2: Google Translate
-    try:
-        resp = await client.get(
-            "https://translate.googleapis.com/translate_a/single",
-            params={"client": "gtx", "sl": "en", "tl": "es", "dt": "t", "q": text},
-            headers={"User-Agent": USER_AGENT},
-        )
-        if resp.status_code == 200:
-            data = resp.json()
-            translated = "".join(part[0] for part in data[0] if part[0]).strip()
-            if translated and translated.lower() != text.lower():
-                return translated
-    except Exception:
-        pass
+    # Intento 2: Google Translate (solo si Wikidata no devolvió nada)
+    if not titles:
+        try:
+            resp = await client.get(
+                "https://translate.googleapis.com/translate_a/single",
+                params={"client": "gtx", "sl": "en", "tl": "es", "dt": "t", "q": text},
+                headers={"User-Agent": USER_AGENT},
+            )
+            if resp.status_code == 200:
+                data = resp.json()
+                translated = "".join(part[0] for part in data[0] if part[0])
+                add_title(translated)
+        except Exception:
+            pass
 
     # Intento 3: MyMemory
-    try:
-        resp = await client.get(
-            "https://api.mymemory.translated.net/get",
-            params={"q": text, "langpair": "en|es"},
-        )
-        if resp.status_code == 200:
-            translated = (
-                resp.json().get("responseData", {}).get("translatedText", "").strip()
+    if not titles:
+        try:
+            resp = await client.get(
+                "https://api.mymemory.translated.net/get",
+                params={"q": text, "langpair": "en|es"},
             )
-            if translated and translated.lower() != text.lower():
-                return translated
-    except Exception:
-        pass
+            if resp.status_code == 200:
+                translated = (
+                    resp.json().get("responseData", {}).get("translatedText", "")
+                )
+                add_title(translated)
+        except Exception:
+            pass
 
     # Intento 4: Lingva
-    try:
-        resp = await client.get(
-            f"https://lingva.ml/api/v1/en/es/{quote(text)}",
-            headers={"User-Agent": USER_AGENT},
-        )
-        if resp.status_code == 200:
-            translated = resp.json().get("translation", "").strip()
-            if translated and translated.lower() != text.lower():
-                return translated
-    except Exception:
-        pass
+    if not titles:
+        try:
+            resp = await client.get(
+                f"https://lingva.ml/api/v1/en/es/{quote(text)}",
+                headers={"User-Agent": USER_AGENT},
+            )
+            if resp.status_code == 200:
+                add_title(resp.json().get("translation", ""))
+        except Exception:
+            pass
 
-    return None
+    return titles
 
 
 async def extract_vimeos_hls(client: httpx.AsyncClient, embed_url: str):
@@ -176,11 +180,9 @@ async def extract_vimeos_hls(client: httpx.AsyncClient, embed_url: str):
 
 
 async def build_queries(client: httpx.AsyncClient, imdb_id: str, title: str):
-    spanish_title = await get_spanish_title(client, imdb_id, title)
+    spanish_titles = await get_spanish_titles(client, imdb_id, title)
 
-    raw_queries = []
-    if spanish_title:
-        raw_queries.append(spanish_title)
+    raw_queries = list(spanish_titles)
     raw_queries.append(title)
 
     queries = []
@@ -195,17 +197,17 @@ async def build_queries(client: httpx.AsyncClient, imdb_id: str, title: str):
         if clean_t and clean_t not in queries:
             queries.append(clean_t)
 
-    return spanish_title, queries
+    return spanish_titles, queries
 
 
 @app.get("/debug/{content_type}/{content_id}")
 async def debug_lookup(content_type: str, content_id: str):
     imdb_id = content_id.split(":")[0]
-    async with httpx.AsyncClient(timeout=15.0) as client:
+    async with httpx.AsyncClient(timeout=20.0) as client:
         title, year = await get_imdb_meta(client, content_type, imdb_id)
         if not title:
             return {"error": "No se encontro metadata en Cinemeta"}
-        spanish_title, queries = await build_queries(client, imdb_id, title)
+        spanish_titles, queries = await build_queries(client, imdb_id, title)
         found = {}
         for q in queries:
             r = await client.get(
@@ -229,7 +231,7 @@ async def debug_lookup(content_type: str, content_id: str):
         return {
             "imdb_title": title,
             "year": year,
-            "spanish_title": spanish_title,
+            "spanish_titles": spanish_titles,
             "queries": queries,
             "results": found,
         }
@@ -244,7 +246,7 @@ async def get_streams(content_type: str, content_id: str):
 
     streams = []
 
-    async with httpx.AsyncClient(timeout=15.0) as client:
+    async with httpx.AsyncClient(timeout=20.0) as client:
         title, year = await get_imdb_meta(client, content_type, imdb_id)
         if not title:
             return {"streams": []}
