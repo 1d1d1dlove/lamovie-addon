@@ -1,6 +1,7 @@
 import re
 import json
 import httpx
+from urllib.parse import quote
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
@@ -55,8 +56,31 @@ async def get_imdb_meta(client: httpx.AsyncClient, content_type: str, imdb_id: s
     return meta.get("name"), str(meta.get("releaseInfo", ""))[:4]
 
 
-async def translate_to_spanish(client: httpx.AsyncClient, text: str):
-    # Intento 1: Google Translate
+async def get_spanish_title(client: httpx.AsyncClient, imdb_id: str, text: str):
+    # Intento 1: Wikidata por ID de IMDb (título oficial en español, no bloquea Render)
+    try:
+        sparql = f'''
+        SELECT ?label WHERE {{
+          ?item wdt:P345 "{imdb_id}" .
+          ?item rdfs:label ?label .
+          FILTER(LANG(?label) = "es")
+        }} LIMIT 1
+        '''
+        resp = await client.get(
+            "https://query.wikidata.org/sparql",
+            params={"query": sparql, "format": "json"},
+            headers={"User-Agent": "LaMovieAddon/1.0 (https://lamovie-addon.onrender.com)"},
+        )
+        if resp.status_code == 200:
+            bindings = resp.json().get("results", {}).get("bindings", [])
+            if bindings:
+                es_label = bindings[0].get("label", {}).get("value", "").strip()
+                if es_label:
+                    return es_label
+    except Exception:
+        pass
+
+    # Intento 2: Google Translate
     try:
         resp = await client.get(
             "https://translate.googleapis.com/translate_a/single",
@@ -71,7 +95,7 @@ async def translate_to_spanish(client: httpx.AsyncClient, text: str):
     except Exception:
         pass
 
-    # Intento 2: MyMemory (respaldo si Google bloquea la IP de Render)
+    # Intento 3: MyMemory
     try:
         resp = await client.get(
             "https://api.mymemory.translated.net/get",
@@ -81,6 +105,19 @@ async def translate_to_spanish(client: httpx.AsyncClient, text: str):
             translated = (
                 resp.json().get("responseData", {}).get("translatedText", "").strip()
             )
+            if translated and translated.lower() != text.lower():
+                return translated
+    except Exception:
+        pass
+
+    # Intento 4: Lingva
+    try:
+        resp = await client.get(
+            f"https://lingva.ml/api/v1/en/es/{quote(text)}",
+            headers={"User-Agent": USER_AGENT},
+        )
+        if resp.status_code == 200:
+            translated = resp.json().get("translation", "").strip()
             if translated and translated.lower() != text.lower():
                 return translated
     except Exception:
@@ -138,8 +175,8 @@ async def extract_vimeos_hls(client: httpx.AsyncClient, embed_url: str):
     return guard_data.get("url"), guard_data.get("credential")
 
 
-async def build_queries(client: httpx.AsyncClient, title: str):
-    spanish_title = await translate_to_spanish(client, title)
+async def build_queries(client: httpx.AsyncClient, imdb_id: str, title: str):
+    spanish_title = await get_spanish_title(client, imdb_id, title)
 
     raw_queries = []
     if spanish_title:
@@ -168,7 +205,7 @@ async def debug_lookup(content_type: str, content_id: str):
         title, year = await get_imdb_meta(client, content_type, imdb_id)
         if not title:
             return {"error": "No se encontro metadata en Cinemeta"}
-        spanish_title, queries = await build_queries(client, title)
+        spanish_title, queries = await build_queries(client, imdb_id, title)
         found = {}
         for q in queries:
             r = await client.get(
@@ -212,7 +249,7 @@ async def get_streams(content_type: str, content_id: str):
         if not title:
             return {"streams": []}
 
-        _, queries = await build_queries(client, title)
+        _, queries = await build_queries(client, imdb_id, title)
 
         expected_type = "movies" if content_type == "movie" else "tvshows"
         candidates = []
