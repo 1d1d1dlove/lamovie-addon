@@ -3,7 +3,7 @@ import base64
 import html as html_lib
 import json
 import re
-from urllib.parse import quote
+from urllib.parse import quote, urlparse
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 import httpx
@@ -46,7 +46,6 @@ STOPWORDS = {
     "the", "and", "for", "from", "with", "that", "this",
 }
 
-# Alias manuales para doramas donde Cinemeta y DoramasFlix usan nombres distintos
 DORAMAS_SLUG_ALIASES = {
     "tt39201866": ["100-days-of-deception"],
 }
@@ -125,7 +124,7 @@ def root():
 def make_manifest(addon_id: str, name: str, description: str):
   return {
       "id": addon_id,
-      "version": "2.7.0",
+      "version": "2.7.1",
       "name": name,
       "description": description,
       "resources": ["stream"],
@@ -795,7 +794,6 @@ async def fetch_doramasflix_streams(
 
   candidate_slugs = list(DORAMAS_SLUG_ALIASES.get(imdb_id, []))
 
-  # Priorizar el título original y alias en inglés de Wikidata
   en_aliases = await get_wikidata_titles(client, imdb_id, "en", title)
   ordered_titles = [title] + en_aliases + [q for q in queries if q != title]
   for q in ordered_titles:
@@ -852,11 +850,22 @@ async def fetch_doramasflix_streams(
           except Exception:
             continue
           if hls_url:
+            parsed = urlparse(iframe_url)
+            origin = f"{parsed.scheme}://{parsed.netloc}"
             found_streams.append({
                 "name": "DoramasFlix\nStreamwish",
                 "title": f"{title} {season}x{episode} • DoramasFlix (HLS)",
                 "url": hls_url,
-                "behaviorHints": {"notWebReady": False},
+                "behaviorHints": {
+                    "notWebReady": True,
+                    "proxyHeaders": {
+                        "request": {
+                            "Origin": origin,
+                            "Referer": f"{origin}/",
+                            "User-Agent": USER_AGENT,
+                        }
+                    },
+                },
             })
 
       if found_streams:
