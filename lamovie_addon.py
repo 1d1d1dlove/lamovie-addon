@@ -59,11 +59,11 @@ def normalize_text(text: str) -> str:
   return text.lower().strip()
 
 
-def extract_keywords(texts: list[str]) -> set[str]:
+def extract_keywords(texts: list[str], min_len: int = 3) -> set[str]:
   words = set()
   for t in texts:
     for w in re.findall(r"[a-z0-9]+", normalize_text(t)):
-      if len(w) >= 2 and w not in STOPWORDS:
+      if len(w) >= min_len and w not in STOPWORDS:
         words.add(w)
   return words
 
@@ -126,7 +126,7 @@ def build_proxy_url(base_url: str, target_url: str, referer: str) -> str:
 def root():
   return {
       "status": "ok",
-      "version": "3.0.3",
+      "version": "3.0.4",
       "addons": {
           "Todos (independiente)": "/all/manifest.json",
           "LaMovie": "/lamovie/manifest.json",
@@ -141,7 +141,7 @@ def root():
 def make_manifest(addon_id: str, name: str, description: str):
   return {
       "id": addon_id,
-      "version": "3.0.3",
+      "version": "3.0.4",
       "name": name,
       "description": description,
       "resources": ["stream"],
@@ -510,8 +510,6 @@ async def fetch_source_streams(
   candidates = []
   seen_ids = set()
 
-  title_keywords = extract_keywords([title] + queries[:2])
-
   for q in queries[:4]:
     try:
       search_resp = await client.get(
@@ -539,11 +537,8 @@ async def fetch_source_streams(
       if content_type == "movie" and has_other_year:
         continue
 
-      post_words = set(re.findall(r"[a-z0-9]+", normalize_text(p.get("title", ""))))
-      hits = len(title_keywords & post_words) if title_keywords else 0
-
       seen_ids.add(pid)
-      score = (1 if year_match else 0, 1 if hits > 0 else 0, hits)
+      score = (1 if year_match else 0,)
       candidates.append((score, p))
 
   candidates.sort(key=lambda x: x[0], reverse=True)
@@ -1017,13 +1012,10 @@ async def fetch_seriesmetro_streams(
   else:
     path_pattern = r"https://www3\.seriesmetro\.net/(?:serie|series|anime|animes|capitulo)/[a-zA-Z0-9\-]+/?"
 
-  search_queries = list(queries)
-  if title not in search_queries:
-    search_queries.append(title)
+  primary_queries = [title] + [q for q in queries[:2] if q != title]
+  core_keywords = extract_keywords(primary_queries, min_len=3)
 
-  title_keywords = extract_keywords([title] + queries[:2])
-
-  for q in search_queries[:4]:
+  for q in primary_queries:
     try:
       r = await client.get(
           f"{base_url}/",
@@ -1036,24 +1028,18 @@ async def fetch_seriesmetro_streams(
     if r.status_code != 200:
       continue
 
-    slug_words = [
-        w
-        for w in re.findall(r"[a-z0-9]+", normalize_text(q))
-        if len(w) >= 3 and w not in STOPWORDS
-    ]
-    if not slug_words:
-      continue
-
     for url in re.findall(path_pattern, r.text):
       clean_url = url.rstrip("/") + "/"
       url_lower = normalize_text(clean_url)
       if clean_url in seen_urls:
         continue
 
-      slug_part = re.split(r"/(?:pelicula|serie|series|anime|animes|capitulo)/", url_lower)[-1]
+      slug_part = re.split(
+          r"/(?:pelicula|serie|series|anime|animes|capitulo)/", url_lower
+      )[-1]
       url_tokens = set(re.findall(r"[a-z0-9]+", slug_part))
-      hits = len(title_keywords & url_tokens) if title_keywords else sum(1 for w in slug_words if w in url_lower)
-      if hits == 0:
+      hits = len(core_keywords & url_tokens) if core_keywords else 0
+      if core_keywords and hits == 0:
         continue
 
       years_in_url = set(re.findall(r"\b(19|20)\d{2}\b", url_lower))
@@ -1092,8 +1078,8 @@ async def fetch_seriesmetro_streams(
         else title
     )
 
-    page_title_words = extract_keywords([page_title])
-    if title_keywords and page_title_words and not (title_keywords & page_title_words):
+    page_title_words = extract_keywords([page_title], min_len=3)
+    if core_keywords and page_title_words and not (core_keywords & page_title_words):
       continue
 
     if content_type == "movie" and year:
