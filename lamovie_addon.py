@@ -130,6 +130,31 @@ async def get_spanish_titles(client: httpx.AsyncClient, imdb_id: str, text: str)
     return titles
 
 
+async def get_episode_post_id(
+    client: httpx.AsyncClient, show_id, season: int, episode: int
+):
+    resp = await client.get(
+        "https://lamovie.org/wp-api/v1/single/episodes/list",
+        params={
+            "_id": show_id,
+            "season": season,
+            "page": 1,
+            "postsPerPage": 50,
+        },
+        headers=LAMOVIE_HEADERS,
+    )
+    if resp.status_code != 200:
+        return None
+    posts = resp.json().get("data", {}).get("posts", [])
+    for ep in posts:
+        if (
+            int(ep.get("season_number", -1)) == season
+            and int(ep.get("episode_number", -1)) == episode
+        ):
+            return ep.get("_id")
+    return None
+
+
 async def extract_vimeos_hls(client: httpx.AsyncClient, embed_url: str):
     embed_url = embed_url.replace("\\/", "/")
     headers = {
@@ -289,9 +314,17 @@ async def get_streams(content_type: str, content_id: str):
 
         for chosen in candidates[:5]:
             post_id = chosen.get("_id")
+            target_id = post_id
+
+            if content_type == "series":
+                ep_id = await get_episode_post_id(client, post_id, season, episode)
+                if not ep_id:
+                    continue
+                target_id = ep_id
+
             player_resp = await client.get(
                 "https://lamovie.org/wp-api/v1/player",
-                params={"postId": post_id, "demo": 0},
+                params={"postId": target_id, "demo": 0},
                 headers=player_headers,
             )
             if player_resp.status_code != 200:
@@ -302,9 +335,6 @@ async def get_streams(content_type: str, content_id: str):
                 embed_url = embed.get("url", "").replace("\\/", "/")
                 if "vimeos.net" not in embed_url:
                     continue
-                if content_type == "series":
-                    if embed.get("season") != season or embed.get("episode") != episode:
-                        continue
 
                 m3u8_url, credential = await extract_vimeos_hls(client, embed_url)
                 if not m3u8_url:
