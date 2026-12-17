@@ -1,0 +1,98 @@
+import re
+import json
+import httpx
+from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
+
+app = FastAPI(title="LaMovie Nuvio Addon")
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+LAMOVIE_BEARER = "eyJpdiI6Im1oSERNSnlWZ2plM09DZ1dBNHV6TXc9PSIsImRhdGEiOiJoclNEEgk2cU4wRzJ0MGRvNVZ0dmt0WmowS1NPZlhWMFZRaElhUnpZVG1FPSJ9"
+
+USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36"
+)
+
+LAMOVIE_HEADERS = {
+    "Accept": "application/json",
+    "Referer": "https://lamovie.org/",
+    "User-Agent": USER_AGENT,
+}
+
+
+@app.get("/")
+def root():
+    return {"status": "ok", "addon": "LaMovie Latino"}
+
+
+@app.get("/manifest.json")
+def get_manifest():
+    return {
+        "id": "org.carol.lamovie",
+        "version": "1.0.0",
+        "name": "LaMovie Latino",
+        "description": "Streams directos desde LaMovie (Vimeos HLS)",
+        "resources": ["stream"],
+        "types": ["movie", "series"],
+        "idPrefixes": ["tt"],
+        "catalogs": [],
+    }
+
+
+async def get_imdb_meta(client: httpx.AsyncClient, content_type: str, imdb_id: str):
+    url = f"https://v3-cinemeta.strem.io/meta/{content_type}/{imdb_id}.json"
+    resp = await client.get(url)
+    if resp.status_code != 200:
+        return None, None
+    meta = resp.json().get("meta", {})
+    return meta.get("name"), str(meta.get("releaseInfo", ""))[:4]
+
+
+async def extract_vimeos_hls(client: httpx.AsyncClient, embed_url: str):
+    headers = {
+        "Referer": "https://lamovie.org/",
+        "User-Agent": USER_AGENT,
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    }
+    resp = await client.get(embed_url, headers=headers, follow_redirects=True)
+    if resp.status_code != 200:
+        return None, None
+
+    html = resp.text
+
+    if 'id="playback"' in html:
+        form_data = dict(
+            re.findall(
+                r'<input[^>]+name=["\']([^"\']+)["\'][^>]+value=["\']([^"\']*)["\']',
+                html,
+            )
+        )
+        action_match = re.search(r'<form[^>]+action=["\']([^"\']+)["\']', html)
+        post_path = action_match.group(1) if action_match else "/embed.html"
+        post_url = (
+            post_path
+            if post_path.startswith("http")
+            else f"https://vimeos.net{post_path}"
+        )
+
+        post_headers = {
+            "Origin": "https://vimeos.net",
+            "Referer": str(resp.url),
+            "User-Agent": USER_AGENT,
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        }
+        post_resp = await client.post(
+            post_url, data=form_data, headers=post_headers, follow_redirects=True
+        )
+        if post_resp.status_code != 200:
+            return None, None
+        html = post_resp.text
+
+    match = re.search(
