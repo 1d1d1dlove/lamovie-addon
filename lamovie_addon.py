@@ -46,6 +46,11 @@ STOPWORDS = {
     "the", "and", "for", "from", "with", "that", "this",
 }
 
+# Alias manuales para doramas donde Cinemeta y DoramasFlix usan nombres distintos
+DORAMAS_SLUG_ALIASES = {
+    "tt39201866": ["100-days-of-deception"],
+}
+
 
 def get_source_headers(source: dict, with_auth: bool = False):
   headers = {
@@ -120,7 +125,7 @@ def root():
 def make_manifest(addon_id: str, name: str, description: str):
   return {
       "id": addon_id,
-      "version": "2.6.0",
+      "version": "2.7.0",
       "name": name,
       "description": description,
       "resources": ["stream"],
@@ -193,14 +198,14 @@ async def get_imdb_meta(
   return meta.get("name"), str(meta.get("releaseInfo", ""))[:4]
 
 
-async def get_spanish_titles(
-    client: httpx.AsyncClient, imdb_id: str, text: str
+async def get_wikidata_titles(
+    client: httpx.AsyncClient, imdb_id: str, lang: str, exclude_text: str = ""
 ):
   titles = []
 
   def add_title(t):
     t = (t or "").strip()
-    if t and t.lower() != text.lower() and t not in titles:
+    if t and t.lower() != exclude_text.lower() and t not in titles:
       titles.append(t)
 
   try:
@@ -208,14 +213,14 @@ async def get_spanish_titles(
         SELECT DISTINCT ?name WHERE {{
           ?item wdt:P345 "{imdb_id}" .
           {{ ?item rdfs:label ?name . }} UNION {{ ?item skos:altLabel ?name . }}
-          FILTER(LANG(?name) = "es")
+          FILTER(LANG(?name) = "{lang}")
         }} LIMIT 10
         """
     resp = await client.get(
         "https://query.wikidata.org/sparql",
         params={"query": sparql, "format": "json"},
         headers={
-            "User-Agent": "LaMovieAddon/2.6 (https://lamovie-addon.onrender.com)"
+            "User-Agent": "LaMovieAddon/2.7 (https://lamovie-addon.onrender.com)"
         },
         timeout=12.0,
     )
@@ -224,6 +229,19 @@ async def get_spanish_titles(
         add_title(b.get("name", {}).get("value", ""))
   except Exception:
     pass
+
+  return titles
+
+
+async def get_spanish_titles(
+    client: httpx.AsyncClient, imdb_id: str, text: str
+):
+  titles = await get_wikidata_titles(client, imdb_id, "es", text)
+
+  def add_title(t):
+    t = (t or "").strip()
+    if t and t.lower() != text.lower() and t not in titles:
+      titles.append(t)
 
   if not titles:
     try:
@@ -760,6 +778,7 @@ async def resolve_embedshortener(
 
 async def fetch_doramasflix_streams(
     client: httpx.AsyncClient,
+    imdb_id: str,
     content_type: str,
     title: str,
     year: str,
@@ -774,9 +793,11 @@ async def fetch_doramasflix_streams(
   base_url = "https://doramasflix.io"
   headers = {"User-Agent": USER_AGENT, "Referer": f"{base_url}/"}
 
-  # Priorizar el título original (en inglés) primero porque DoramasFlix usa ese slug
-  ordered_titles = [title] + [q for q in queries if q != title]
-  candidate_slugs = []
+  candidate_slugs = list(DORAMAS_SLUG_ALIASES.get(imdb_id, []))
+
+  # Priorizar el título original y alias en inglés de Wikidata
+  en_aliases = await get_wikidata_titles(client, imdb_id, "en", title)
+  ordered_titles = [title] + en_aliases + [q for q in queries if q != title]
   for q in ordered_titles:
     slug = re.sub(r"[^a-z0-9]+", "-", q.lower()).strip("-")
     if slug and slug not in candidate_slugs:
@@ -804,7 +825,6 @@ async def fetch_doramasflix_streams(
     if not short_links:
       continue
 
-    # Hasta 2 pasadas por si embedshortener rota a un mirror bloqueado en la primera
     for _ in range(2):
       for s_url in short_links:
         try:
@@ -935,7 +955,14 @@ async def stream_all(content_type: str, content_id: str):
                 client, content_type, title, year, queries, season, episode
             ),
             fetch_doramasflix_streams(
-                client, content_type, title, year, queries, season, episode
+                client,
+                imdb_id,
+                content_type,
+                title,
+                year,
+                queries,
+                season,
+                episode,
             ),
             return_exceptions=True,
         )
@@ -1049,7 +1076,7 @@ async def stream_doramasflix(content_type: str, content_id: str):
       return {"streams": not_found_stream("DoramasFlix")}
     _, queries = await build_queries(client, imdb_id, title)
     streams = await fetch_doramasflix_streams(
-        client, content_type, title, year, queries, season, episode
+        client, imdb_id, content_type, title, year, queries, season, episode
     )
     if not streams:
       return {"streams": not_found_stream("DoramasFlix")}
