@@ -2,6 +2,7 @@ import asyncio
 import html as html_lib
 import json
 import re
+import unicodedata
 from urllib.parse import quote, urljoin, urlparse
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -43,12 +44,28 @@ WP_SOURCES = {
 
 STOPWORDS = {
     "los", "las", "del", "una", "uno", "por", "para", "con", "sin",
-    "the", "and", "for", "from", "with", "that", "this",
+    "the", "and", "for", "from", "with", "that", "this", "ver", "pelicula",
+    "completa", "espanol", "latino", "online", "gratis",
 }
 
 DORAMAS_SLUG_ALIASES = {
     "tt39201866": ["100-days-of-deception"],
 }
+
+
+def normalize_text(text: str) -> str:
+  text = unicodedata.normalize("NFKD", text or "")
+  text = "".join(ch for ch in text if not unicodedata.combining(ch))
+  return text.lower().strip()
+
+
+def extract_keywords(texts: list[str]) -> set[str]:
+  words = set()
+  for t in texts:
+    for w in re.findall(r"[a-z0-9]+", normalize_text(t)):
+      if len(w) >= 2 and w not in STOPWORDS:
+        words.add(w)
+  return words
 
 
 def get_source_headers(source: dict, with_auth: bool = False):
@@ -63,7 +80,6 @@ def get_source_headers(source: dict, with_auth: bool = False):
 
 
 def not_found_stream(source_name: str = ""):
-  # Devuelve lista vacía para que las fuentes sin resultados desaparezcan directamente
   return []
 
 
@@ -110,7 +126,7 @@ def build_proxy_url(base_url: str, target_url: str, referer: str) -> str:
 def root():
   return {
       "status": "ok",
-      "version": "3.0.0",
+      "version": "3.0.1",
       "addons": {
           "Todos (independiente)": "/all/manifest.json",
           "LaMovie": "/lamovie/manifest.json",
@@ -125,7 +141,7 @@ def root():
 def make_manifest(addon_id: str, name: str, description: str):
   return {
       "id": addon_id,
-      "version": "3.0.0",
+      "version": "3.0.1",
       "name": name,
       "description": description,
       "resources": ["stream"],
@@ -494,7 +510,9 @@ async def fetch_source_streams(
   candidates = []
   seen_ids = set()
 
-  for q in queries[:4]:
+  title_keywords = extract_keywords([title] + queries[:2])
+
+  for q in queries[:3]:
     try:
       search_resp = await client.get(
           f"{source['base_url']}/wp-api/v1/search",
@@ -510,21 +528,36 @@ async def fetch_source_streams(
       pid = p.get("_id")
       if not pid or pid in seen_ids:
         continue
-      if p.get("type") in expected_types:
-        seen_ids.add(pid)
-        candidates.append(p)
+      if p.get("type") not in expected_types:
+        continue
 
-  if year:
-    candidates.sort(
-        key=lambda p: 0 if year in str(p.get("release_date", "")) else 1
-    )
+      post_title_norm = normalize_text(p.get("title", ""))
+      post_words = set(re.findall(r"[a-z0-9]+", post_title_norm))
+      hits = len(title_keywords & post_words) if title_keywords else 0
+      if title_keywords and hits == 0:
+        continue
 
-  if not candidates:
+      rel_date = str(p.get("release_date", ""))
+      year_match = bool(year and year in rel_date)
+      has_other_year = bool(
+          year and re.search(r"\b(19|20)\d{2}\b", rel_date) and not year_match
+      )
+      if content_type == "movie" and has_other_year:
+        continue
+
+      seen_ids.add(pid)
+      score = (1 if year_match else 0, hits)
+      candidates.append((score, p))
+
+  candidates.sort(key=lambda x: x[0], reverse=True)
+  ordered_candidates = [p for _, p in candidates]
+
+  if not ordered_candidates:
     return found_streams
 
   player_headers = get_source_headers(source, with_auth=True)
 
-  for chosen in candidates[:4]:
+  for chosen in ordered_candidates[:3]:
     post_id = chosen.get("_id")
     target_id = post_id
 
@@ -636,9 +669,9 @@ async def fetch_hackstore_is_streams(
       continue
 
     slug_words = [
-        w.lower()
-        for w in re.findall(r"[a-zA-Z0-9]+", q)
-        if len(w) >= 3 and w.lower() not in STOPWORDS
+        w
+        for w in re.findall(r"[a-z0-9]+", normalize_text(q))
+        if len(w) >= 3 and w not in STOPWORDS
     ]
     if not slug_words:
       continue
@@ -888,7 +921,7 @@ async def fetch_doramasflix_streams(
   en_aliases = await get_wikidata_titles(client, imdb_id, "en", title)
   ordered_titles = [title] + en_aliases + [q for q in queries if q != title]
   for q in ordered_titles:
-    slug = re.sub(r"[^a-z0-9]+", "-", q.lower()).strip("-")
+    slug = re.sub(r"[^a-z0-9]+", "-", normalize_text(q)).strip("-")
     if slug and slug not in candidate_slugs:
       candidate_slugs.append(slug)
 
@@ -991,6 +1024,8 @@ async def fetch_seriesmetro_streams(
   if title not in search_queries:
     search_queries.append(title)
 
+  title_keywords = extract_keywords([title] + queries[:2])
+
   for q in search_queries[:4]:
     try:
       r = await client.get(
@@ -1005,31 +1040,37 @@ async def fetch_seriesmetro_streams(
       continue
 
     slug_words = [
-        w.lower()
-        for w in re.findall(r"[a-zA-Z0-9]+", q)
-        if len(w) >= 3 and w.lower() not in STOPWORDS
+        w
+        for w in re.findall(r"[a-z0-9]+", normalize_text(q))
+        if len(w) >= 3 and w not in STOPWORDS
     ]
     if not slug_words:
       continue
 
     for url in re.findall(path_pattern, r.text):
       clean_url = url.rstrip("/") + "/"
-      url_lower = clean_url.lower()
+      url_lower = normalize_text(clean_url)
       if clean_url in seen_urls:
         continue
 
-      hits = sum(1 for w in slug_words if w in url_lower)
-      has_year = bool(year and year in url_lower)
+      url_tokens = set(re.findall(r"[a-z0-9]+", url_lower.split("/pelicula/")[-1].split("/serie/")[-1].split("/capitulo/")[-1]))
+      hits = len(title_keywords & url_tokens) if title_keywords else sum(1 for w in slug_words if w in url_lower)
+      if hits == 0:
+        continue
 
-      if hits >= 1 or has_year:
-        seen_urls.add(clean_url)
-        score = (1 if has_year else 0, hits)
-        scored_candidates.append((score, clean_url))
+      years_in_url = set(re.findall(r"\b(19|20)\d{2}\b", url_lower))
+      has_year = bool(year and year in url_lower)
+      if content_type == "movie" and year and years_in_url and year not in years_in_url:
+        continue
+
+      seen_urls.add(clean_url)
+      score = (hits, 1 if has_year else 0)
+      scored_candidates.append((score, clean_url))
 
   scored_candidates.sort(key=lambda x: x[0], reverse=True)
   candidates = [u for _, u in scored_candidates]
 
-  for page_url in candidates[:4]:
+  for page_url in candidates[:3]:
     target_url = page_url
     try:
       page_resp = await client.get(
