@@ -112,4 +112,98 @@ async def get_streams(content_type: str, content_id: str):
 
     streams = []
 
-    async with httpx.AsyncClient(timeout=15
+    async with httpx.AsyncClient(timeout=15.0) as client:
+        title, year = await get_imdb_meta(client, content_type, imdb_id)
+        if not title:
+            return {"streams": []}
+
+        queries = [title]
+        if ":" in title:
+            queries.append(title.split(":")[0].strip())
+            queries.append(title.split(":")[-1].strip())
+        clean_title = re.sub(r"[^a-zA-Z0-9\s]", " ", title).strip()
+        if clean_title not in queries:
+            queries.append(clean_title)
+
+        expected_type = "movies" if content_type == "movie" else "tvshows"
+        candidates = []
+        seen_ids = set()
+
+        for q in queries:
+            search_resp = await client.get(
+                "https://lamovie.org/wp-api/v1/search",
+                params={"postType": "any", "q": q, "postsPerPage": 15},
+                headers=LAMOVIE_HEADERS,
+            )
+            if search_resp.status_code != 200:
+                continue
+            posts = search_resp.json().get("data", {}).get("posts", [])
+            for p in posts:
+                pid = p.get("_id")
+                if not pid or pid in seen_ids:
+                    continue
+                if p.get("type") == expected_type:
+                    seen_ids.add(pid)
+                    candidates.append(p)
+
+        if year:
+            candidates.sort(
+                key=lambda p: 0 if year in str(p.get("release_date", "")) else 1
+            )
+
+        if not candidates:
+            return {"streams": []}
+
+        player_headers = {
+            **LAMOVIE_HEADERS,
+            "Authorization": f"Bearer {LAMOVIE_BEARER}",
+        }
+
+        for chosen in candidates[:5]:
+            post_id = chosen.get("_id")
+            player_resp = await client.get(
+                "https://lamovie.org/wp-api/v1/player",
+                params={"postId": post_id, "demo": 0},
+                headers=player_headers,
+            )
+            if player_resp.status_code != 200:
+                continue
+
+            embeds = player_resp.json().get("data", {}).get("embeds", [])
+            for embed in embeds:
+                embed_url = embed.get("url", "")
+                if "vimeos.net" not in embed_url:
+                    continue
+                if content_type == "series":
+                    if embed.get("season") != season or embed.get("episode") != episode:
+                        continue
+
+                m3u8_url, credential = await extract_vimeos_hls(client, embed_url)
+                if not m3u8_url:
+                    continue
+
+                lang = embed.get("language", "Latino")
+                quality = embed.get("quality", "Full HD")
+                req_headers = {
+                    "Origin": "https://vimeos.net",
+                    "Referer": "https://vimeos.net/",
+                    "User-Agent": USER_AGENT,
+                }
+                if credential:
+                    req_headers["X-Xvs-Playback"] = credential
+
+                streams.append(
+                    {
+                        "name": f"LaMovie\n{quality}",
+                        "title": f"{chosen.get('title', title)} • {lang} (Vimeos)",
+                        "url": m3u8_url,
+                        "behaviorHints": {
+                            "notWebReady": True,
+                            "proxyHeaders": {"request": req_headers},
+                        },
+                    }
+                )
+            if streams:
+                break
+
+    return {"streams": streams}
