@@ -78,7 +78,12 @@ def unpack_js_packer(html: str) -> str:
   if not match:
     return ""
 
-  p, a, c, k = match.group(1), int(match.group(2)), int(match.group(3)), match.group(4).split("|")
+  p, a, c, k = (
+      match.group(1),
+      int(match.group(2)),
+      int(match.group(3)),
+      match.group(4).split("|"),
+  )
 
   def base_encode(num: int, base: int) -> str:
     chars = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
@@ -115,7 +120,7 @@ def root():
 def make_manifest(addon_id: str, name: str, description: str):
   return {
       "id": addon_id,
-      "version": "2.5.0",
+      "version": "2.6.0",
       "name": name,
       "description": description,
       "resources": ["stream"],
@@ -210,7 +215,7 @@ async def get_spanish_titles(
         "https://query.wikidata.org/sparql",
         params={"query": sparql, "format": "json"},
         headers={
-            "User-Agent": "LaMovieAddon/2.5 (https://lamovie-addon.onrender.com)"
+            "User-Agent": "LaMovieAddon/2.6 (https://lamovie-addon.onrender.com)"
         },
         timeout=12.0,
     )
@@ -769,8 +774,10 @@ async def fetch_doramasflix_streams(
   base_url = "https://doramasflix.io"
   headers = {"User-Agent": USER_AGENT, "Referer": f"{base_url}/"}
 
+  # Priorizar el título original (en inglés) primero porque DoramasFlix usa ese slug
+  ordered_titles = [title] + [q for q in queries if q != title]
   candidate_slugs = []
-  for q in queries[:5]:
+  for q in ordered_titles:
     slug = re.sub(r"[^a-z0-9]+", "-", q.lower()).strip("-")
     if slug and slug not in candidate_slugs:
       candidate_slugs.append(slug)
@@ -797,41 +804,43 @@ async def fetch_doramasflix_streams(
     if not short_links:
       continue
 
-    for s_url in short_links:
-      try:
-        iframe_url = await resolve_embedshortener(client, s_url)
-      except Exception:
-        continue
-      if not iframe_url or any(d in iframe_url for d in skip_domains):
-        continue
-
-      # Streamtape
-      if "streamtape.com" in iframe_url:
+    # Hasta 2 pasadas por si embedshortener rota a un mirror bloqueado en la primera
+    for _ in range(2):
+      for s_url in short_links:
         try:
-          mp4_url = await extract_streamtape_mp4(client, iframe_url)
+          iframe_url = await resolve_embedshortener(client, s_url)
         except Exception:
           continue
-        if mp4_url:
-          found_streams.append({
-              "name": "DoramasFlix\nStreamtape",
-              "title": f"{title} {season}x{episode} • DoramasFlix",
-              "url": mp4_url,
-              "behaviorHints": {"notWebReady": False},
-          })
-
-      # Cualquier mirror de Streamwish (ghbrisk.com, do7go.com, etc.)
-      else:
-        try:
-          hls_url = await extract_streamwish_hls(client, iframe_url)
-        except Exception:
+        if not iframe_url or any(d in iframe_url for d in skip_domains):
           continue
-        if hls_url:
-          found_streams.append({
-              "name": "DoramasFlix\nStreamwish",
-              "title": f"{title} {season}x{episode} • DoramasFlix (HLS)",
-              "url": hls_url,
-              "behaviorHints": {"notWebReady": False},
-          })
+
+        if "streamtape.com" in iframe_url:
+          try:
+            mp4_url = await extract_streamtape_mp4(client, iframe_url)
+          except Exception:
+            continue
+          if mp4_url:
+            found_streams.append({
+                "name": "DoramasFlix\nStreamtape",
+                "title": f"{title} {season}x{episode} • DoramasFlix",
+                "url": mp4_url,
+                "behaviorHints": {"notWebReady": False},
+            })
+        else:
+          try:
+            hls_url = await extract_streamwish_hls(client, iframe_url)
+          except Exception:
+            continue
+          if hls_url:
+            found_streams.append({
+                "name": "DoramasFlix\nStreamwish",
+                "title": f"{title} {season}x{episode} • DoramasFlix (HLS)",
+                "url": hls_url,
+                "behaviorHints": {"notWebReady": False},
+            })
+
+      if found_streams:
+        break
 
     if found_streams:
       break
