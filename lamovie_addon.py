@@ -829,7 +829,7 @@ async def fetch_doramasflix_streams(
   return found_streams
 
 
-# ---------------- ENDPOINT DEBUG DORAMASFLIX ----------------
+# ---------------- ENDPOINTS DEBUG ----------------
 
 
 @app.get("/debug/doramasflix/{slug}/{season}/{episode}")
@@ -861,6 +861,30 @@ async def debug_doramasflix(slug: str, season: int, episode: int):
         "status": r.status_code,
         "short_links_found": len(short_links),
         "results": results,
+    }
+
+
+@app.get("/debug/voe")
+async def debug_voe(url: str = "https://voe.sx/e/ljjobh2owsul"):
+  headers = {"User-Agent": USER_AGENT, "Referer": "https://doramasflix.io/"}
+  async with httpx.AsyncClient(timeout=20.0, follow_redirects=True) as client:
+    r = await client.get(url, headers=headers)
+    html = r.text
+    redir = re.search(
+        r"window\.location\.href\s*=\s*['\"](https?://[^'\"]+)['\"]", html
+    )
+    final_url = str(r.url)
+    if redir:
+      r2 = await client.get(redir.group(1), headers=headers)
+      html = r2.text
+      final_url = str(r2.url)
+    return {
+        "status": r.status_code,
+        "final_url": final_url,
+        "html_len": len(html),
+        "has_m3u8": ".m3u8" in html,
+        "has_hls": "hls" in html.lower(),
+        "snippet": html[:1500],
     }
 
 
