@@ -55,6 +55,21 @@ async def get_imdb_meta(client: httpx.AsyncClient, content_type: str, imdb_id: s
     return meta.get("name"), str(meta.get("releaseInfo", ""))[:4]
 
 
+async def translate_to_spanish(client: httpx.AsyncClient, text: str):
+    try:
+        resp = await client.get(
+            "https://translate.googleapis.com/translate_a/single",
+            params={"client": "gtx", "sl": "en", "tl": "es", "dt": "t", "q": text},
+        )
+        if resp.status_code == 200:
+            data = resp.json()
+            translated = "".join(part[0] for part in data[0] if part[0])
+            return translated.strip()
+    except Exception:
+        pass
+    return None
+
+
 async def extract_vimeos_hls(client: httpx.AsyncClient, embed_url: str):
     headers = {
         "Referer": "https://lamovie.org/",
@@ -117,13 +132,25 @@ async def get_streams(content_type: str, content_id: str):
         if not title:
             return {"streams": []}
 
-        queries = [title]
-        if ":" in title:
-            queries.append(title.split(":")[0].strip())
-            queries.append(title.split(":")[-1].strip())
-        clean_title = re.sub(r"[^a-zA-Z0-9\s]", " ", title).strip()
-        if clean_title not in queries:
-            queries.append(clean_title)
+        spanish_title = await translate_to_spanish(client, title)
+
+        # Priorizar siempre la búsqueda en español primero
+        raw_queries = []
+        if spanish_title:
+            raw_queries.append(spanish_title)
+        raw_queries.append(title)
+
+        queries = []
+        for t in raw_queries:
+            if t and t not in queries:
+                queries.append(t)
+            if ":" in t:
+                for chunk in (t.split(":")[0].strip(), t.split(":")[-1].strip()):
+                    if chunk and chunk not in queries:
+                        queries.append(chunk)
+            clean_t = re.sub(r"[^a-zA-Z0-9áéíóúÁÉÍÓÚñÑ\s]", " ", t).strip()
+            if clean_t and clean_t not in queries:
+                queries.append(clean_t)
 
         expected_type = "movies" if content_type == "movie" else "tvshows"
         candidates = []
