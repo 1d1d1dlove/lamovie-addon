@@ -95,4 +95,4 @@ async def extract_vimeos_hls(client: httpx.AsyncClient, embed_url: str):
             return None, None
         html = post_resp.text
 
-    match = re.search(
+    match = re.search(r"XVSPlaybackGuard\.create\(\s*(\{.*?\})\s*\)", html, re.DOTALL)
