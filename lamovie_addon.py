@@ -3,9 +3,10 @@ import base64
 import html as html_lib
 import json
 import re
-from urllib.parse import quote, urlparse
-from fastapi import FastAPI
+from urllib.parse import quote, urljoin, urlparse
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import Response, StreamingResponse
 import httpx
 
 app = FastAPI(title="LaMovie / Hackstore / Hackstore.is / DoramasFlix Addons")
@@ -107,6 +108,10 @@ def unpack_js_packer(html: str) -> str:
   return re.sub(r"\b\w+\b", lambda m: d.get(m.group(0), m.group(0)), p)
 
 
+def build_proxy_url(base_url: str, target_url: str, referer: str) -> str:
+  return f"{base_url}/proxy?url={quote(target_url, safe='')}&ref={quote(referer, safe='')}"
+
+
 @app.get("/")
 def root():
   return {
@@ -124,7 +129,7 @@ def root():
 def make_manifest(addon_id: str, name: str, description: str):
   return {
       "id": addon_id,
-      "version": "2.7.2",
+      "version": "2.8.0",
       "name": name,
       "description": description,
       "resources": ["stream"],
@@ -132,6 +137,86 @@ def make_manifest(addon_id: str, name: str, description: str):
       "idPrefixes": ["tt"],
       "catalogs": [],
   }
+
+
+# ---------------- PROXY HLS (MISMA IP DE RENDER) ----------------
+
+
+@app.get("/proxy")
+async def proxy_hls(request: Request, url: str, ref: str = ""):
+  if not url.startswith(("http://", "https://")):
+    raise HTTPException(status_code=400, detail="URL inválida")
+
+  referer = ref or "https://doramasflix.io/"
+  parsed_ref = urlparse(referer)
+  origin = f"{parsed_ref.scheme}://{parsed_ref.netloc}"
+
+  headers = {
+      "User-Agent": USER_AGENT,
+      "Referer": referer,
+      "Origin": origin,
+  }
+  if "range" in request.headers:
+    headers["Range"] = request.headers["range"]
+
+  base_url = str(request.base_url).rstrip("/")
+  is_m3u8 = ".m3u8" in url.lower()
+
+  if is_m3u8:
+    async with httpx.AsyncClient(timeout=25.0, follow_redirects=True) as client:
+      resp = await client.get(url, headers=headers)
+    if resp.status_code >= 400:
+      raise HTTPException(status_code=resp.status_code, detail="Error en origen HLS")
+
+    final_url = str(resp.url)
+    rewritten_lines = []
+    for line in resp.text.splitlines():
+      stripped = line.strip()
+      if not stripped:
+        rewritten_lines.append(line)
+      elif stripped.startswith("#"):
+        def replace_uri(m):
+          abs_u = urljoin(final_url, m.group(1))
+          return f'URI="{build_proxy_url(base_url, abs_u, referer)}"'
+        rewritten_lines.append(re.sub(r'URI="([^"]+)"', replace_uri, line))
+      else:
+        abs_u = urljoin(final_url, stripped)
+        rewritten_lines.append(build_proxy_url(base_url, abs_u, referer))
+
+    return Response(
+        content="\n".join(rewritten_lines),
+        media_type="application/vnd.apple.mpegurl",
+        headers={"Access-Control-Allow-Origin": "*"},
+    )
+
+  client = httpx.AsyncClient(timeout=60.0, follow_redirects=True)
+  req = client.build_request("GET", url, headers=headers)
+  resp = await client.send(req, stream=True)
+
+  if resp.status_code >= 400:
+    await resp.aclose()
+    await client.aclose()
+    raise HTTPException(status_code=resp.status_code, detail="Error en segmento")
+
+  async def stream_gen():
+    try:
+      async for chunk in resp.aiter_bytes(chunk_size=65536):
+        yield chunk
+    finally:
+      await resp.aclose()
+      await client.aclose()
+
+  out_headers = {"Access-Control-Allow-Origin": "*"}
+  for h in ("content-length", "content-range", "accept-ranges"):
+    if h in resp.headers:
+      out_headers[h] = resp.headers[h]
+
+  return StreamingResponse(
+      stream_gen(),
+      status_code=resp.status_code,
+      media_type=resp.headers.get("content-type", "video/mp2t"),
+      headers=out_headers,
+  )
 
 
 # ---------------- MANIFESTS ----------------
@@ -219,7 +304,7 @@ async def get_wikidata_titles(
         "https://query.wikidata.org/sparql",
         params={"query": sparql, "format": "json"},
         headers={
-            "User-Agent": "LaMovieAddon/2.7 (https://lamovie-addon.onrender.com)"
+            "User-Agent": "LaMovieAddon/2.8 (https://lamovie-addon.onrender.com)"
         },
         timeout=12.0,
     )
@@ -693,7 +778,7 @@ async def fetch_hackstore_is_streams(
   return found_streams
 
 
-# ---------------- EXTRACTORES DORAMASFLIX (STREAMWISH GENÉRICO + STREAMTAPE) ----------------
+# ---------------- EXTRACTORES DORAMASFLIX (STREAMWISH + PROXY / STREAMTAPE) ----------------
 
 
 async def extract_streamwish_hls(client: httpx.AsyncClient, embed_url: str):
@@ -742,7 +827,6 @@ async def extract_streamtape_mp4(client: httpx.AsyncClient, embed_url: str):
   if url.startswith("//"):
     url = "https:" + url
 
-  # Corrige dominios rotos por concatenación (ej. streamtape.codm) y valida /get_video
   parsed = urlparse(url)
   if "streamtape." not in parsed.netloc or "/get_video" not in parsed.path:
     return None
@@ -790,6 +874,7 @@ async def fetch_doramasflix_streams(
     queries: list,
     season: int,
     episode: int,
+    proxy_base_url: str,
 ):
   found_streams = []
   if content_type != "series":
@@ -857,21 +942,13 @@ async def fetch_doramasflix_streams(
             continue
           if hls_url:
             parsed = urlparse(iframe_url)
-            origin = f"{parsed.scheme}://{parsed.netloc}"
+            ref = f"{parsed.scheme}://{parsed.netloc}/"
+            proxied = build_proxy_url(proxy_base_url, hls_url, ref)
             found_streams.append({
                 "name": "DoramasFlix\nStreamwish",
-                "title": f"{title} {season}x{episode} • DoramasFlix (HLS)",
-                "url": hls_url,
-                "behaviorHints": {
-                    "notWebReady": True,
-                    "proxyHeaders": {
-                        "request": {
-                            "Origin": origin,
-                            "Referer": f"{origin}/",
-                            "User-Agent": USER_AGENT,
-                        }
-                    },
-                },
+                "title": f"{title} {season}x{episode} • DoramasFlix (HLS Proxy)",
+                "url": proxied,
+                "behaviorHints": {"notWebReady": False},
             })
 
       if found_streams:
@@ -924,13 +1001,14 @@ async def debug_doramasflix(slug: str, season: int, episode: int):
 
 
 @app.get("/all/stream/{content_type}/{content_id}.json")
-async def stream_all(content_type: str, content_id: str):
+async def stream_all(request: Request, content_type: str, content_id: str):
   parts = content_id.split(":")
   imdb_id = parts[0]
   season = int(parts[1]) if len(parts) > 1 else 0
   episode = int(parts[2]) if len(parts) > 2 else 0
+  proxy_base_url = str(request.base_url).rstrip("/")
 
-  async with httpx.AsyncClient(timeout=20.0) as client:
+  async with httpx.AsyncClient(timeout=25.0) as client:
     title, year = await get_imdb_meta(client, content_type, imdb_id)
     if not title:
       return {
@@ -978,6 +1056,7 @@ async def stream_all(content_type: str, content_id: str):
                 queries,
                 season,
                 episode,
+                proxy_base_url,
             ),
             return_exceptions=True,
         )
@@ -1079,19 +1158,28 @@ async def stream_hackstore_is(content_type: str, content_id: str):
 
 
 @app.get("/doramasflix/stream/{content_type}/{content_id}.json")
-async def stream_doramasflix(content_type: str, content_id: str):
+async def stream_doramasflix(request: Request, content_type: str, content_id: str):
   parts = content_id.split(":")
   imdb_id = parts[0]
   season = int(parts[1]) if len(parts) > 1 else 0
   episode = int(parts[2]) if len(parts) > 2 else 0
+  proxy_base_url = str(request.base_url).rstrip("/")
 
-  async with httpx.AsyncClient(timeout=20.0) as client:
+  async with httpx.AsyncClient(timeout=25.0) as client:
     title, year = await get_imdb_meta(client, content_type, imdb_id)
     if not title:
       return {"streams": not_found_stream("DoramasFlix")}
     _, queries = await build_queries(client, imdb_id, title)
     streams = await fetch_doramasflix_streams(
-        client, imdb_id, content_type, title, year, queries, season, episode
+        client,
+        imdb_id,
+        content_type,
+        title,
+        year,
+        queries,
+        season,
+        episode,
+        proxy_base_url,
     )
     if not streams:
       return {"streams": not_found_stream("DoramasFlix")}
