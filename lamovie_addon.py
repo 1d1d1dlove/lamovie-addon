@@ -1,3 +1,4 @@
+import asyncio
 import html as html_lib
 import json
 import re
@@ -6,7 +7,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 import httpx
 
-app = FastAPI(title="LaMovie / Hackstore / Hackstore.is Addons")
+app = FastAPI(title="LaMovie / Hackstore / Hackstore.is / DoramasFlix Addons")
 
 app.add_middleware(
     CORSMiddleware,
@@ -71,9 +72,11 @@ def root():
   return {
       "status": "ok",
       "addons": {
+          "Todos (ordenado)": "/all/manifest.json",
           "LaMovie": "/lamovie/manifest.json",
           "Hackstore.mx": "/hackstore/manifest.json",
           "Hackstore.is": "/hackstore-is/manifest.json",
+          "DoramasFlix": "/doramasflix/manifest.json",
       },
   }
 
@@ -81,7 +84,7 @@ def root():
 def make_manifest(addon_id: str, name: str, description: str):
   return {
       "id": addon_id,
-      "version": "2.0.1",
+      "version": "2.2.0",
       "name": name,
       "description": description,
       "resources": ["stream"],
@@ -91,7 +94,16 @@ def make_manifest(addon_id: str, name: str, description: str):
   }
 
 
-# ---------------- MANIFESTS INDEPENDIENTES ----------------
+# ---------------- MANIFESTS ----------------
+
+
+@app.get("/all/manifest.json")
+def manifest_all():
+  return make_manifest(
+      "org.carol.all",
+      "Latino All-in-One",
+      "LaMovie, Hackstore.mx, Hackstore.is y DoramasFlix en paralelo (disponibles arriba)",
+  )
 
 
 @app.get("/manifest.json")
@@ -119,6 +131,15 @@ def manifest_hackstore_is():
       "org.carol.hackstoreis",
       "Hackstore.is Latino",
       "Streams directos desde Hackstore.is (Vimeos HLS)",
+  )
+
+
+@app.get("/doramasflix/manifest.json")
+def manifest_doramasflix():
+  return make_manifest(
+      "org.carol.doramasflix",
+      "DoramasFlix Latino",
+      "Streams directos desde DoramasFlix (Streamtape)",
   )
 
 
@@ -159,7 +180,7 @@ async def get_spanish_titles(
         "https://query.wikidata.org/sparql",
         params={"query": sparql, "format": "json"},
         headers={
-            "User-Agent": "LaMovieAddon/2.0 (https://lamovie-addon.onrender.com)"
+            "User-Agent": "LaMovieAddon/2.2 (https://lamovie-addon.onrender.com)"
         },
         timeout=12.0,
     )
@@ -469,7 +490,6 @@ async def fetch_hackstore_is_streams(
   else:
     path_pattern = r"https://hackstore\.is/(?:series|animes)/[a-zA-Z0-9\-]+/?"
 
-  # Priorizamos el título original en inglés primero para hackstore.is
   search_queries = [title] + [q for q in queries if q != title]
 
   for q in search_queries[:5]:
@@ -624,6 +644,214 @@ async def fetch_hackstore_is_streams(
   return found_streams
 
 
+# ---------------- EXTRACTOR DORAMASFLIX (STREAMTAPE) ----------------
+
+
+async def extract_streamtape_mp4(client: httpx.AsyncClient, embed_url: str):
+  headers = {
+      "User-Agent": USER_AGENT,
+      "Referer": "https://streamtape.com/",
+  }
+  resp = await client.get(embed_url, headers=headers, follow_redirects=True)
+  if resp.status_code != 200:
+    return None
+
+  html = resp.text
+  match = re.search(
+      r"getElementById\(['\"](?:robotlink|norobotlink|ideoooolink)['\"]\)\.innerHTML\s*=\s*['\"]([^'\"]+)['\"]\s*\+\s*\(['\"]([^'\"]+)['\"]\)(?:\.substring\((\d+)\))?",
+      html,
+  )
+  if not match:
+    return None
+
+  base_part = match.group(1)
+  token_part = match.group(2)
+  sub = int(match.group(3)) if match.group(3) else 0
+  if sub:
+    token_part = token_part[sub:]
+
+  url = f"{base_part}{token_part}&stream=1"
+  if url.startswith("//"):
+    url = "https:" + url
+  return url
+
+
+async def resolve_embedshortener(
+    client: httpx.AsyncClient, shortener_url: str
+):
+  headers = {
+      "User-Agent": USER_AGENT,
+      "Origin": "https://embedshortener.co",
+      "Referer": shortener_url,
+      "Accept": "text/x-component",
+      "Content-Type": "text/plain;charset=UTF-8",
+      "Next-Action": "40845ac7230f2132e916a0a6cab98560f430182c88",
+  }
+  token_match = re.search(r"/e/([A-Za-z0-9\-_\.]+)", shortener_url)
+  if not token_match:
+    return None
+  jwt_token = token_match.group(1)
+
+  resp = await client.post(
+      shortener_url,
+      content=json.dumps([jwt_token]),
+      headers=headers,
+      follow_redirects=True,
+  )
+  if resp.status_code != 200:
+    return None
+
+  iframe_match = re.search(r'"iframeUrl"\s*:\s*"([^"]+)"', resp.text)
+  return (
+      iframe_match.group(1).replace("\\/", "/") if iframe_match else None
+  )
+
+
+async def fetch_doramasflix_streams(
+    client: httpx.AsyncClient,
+    content_type: str,
+    title: str,
+    year: str,
+    queries: list,
+    season: int,
+    episode: int,
+):
+  found_streams = []
+  if content_type != "series":
+    return found_streams
+
+  base_url = "https://doramasflix.io"
+  headers = {"User-Agent": USER_AGENT, "Referer": f"{base_url}/"}
+
+  candidate_slugs = []
+  for q in queries[:5]:
+    slug = re.sub(r"[^a-z0-9]+", "-", q.lower()).strip("-")
+    if slug and slug not in candidate_slugs:
+      candidate_slugs.append(slug)
+
+  for slug in candidate_slugs:
+    ep_url = f"{base_url}/capitulos/{slug}-{season}x{episode}"
+    try:
+      r = await client.get(ep_url, headers=headers, follow_redirects=True)
+    except Exception:
+      continue
+    if r.status_code != 200:
+      continue
+
+    short_links = re.findall(
+        r"https://embedshortener\.co/e/[A-Za-z0-9\-_\.]+",
+        r.text.replace("\\/", "/"),
+    )
+    if not short_links:
+      continue
+
+    seen = set()
+    for s_url in short_links:
+      if s_url in seen:
+        continue
+      seen.add(s_url)
+
+      try:
+        iframe_url = await resolve_embedshortener(client, s_url)
+      except Exception:
+        continue
+      if not iframe_url or "streamtape.com" not in iframe_url:
+        continue
+
+      try:
+        mp4_url = await extract_streamtape_mp4(client, iframe_url)
+      except Exception:
+        continue
+      if not mp4_url:
+        continue
+
+      found_streams.append({
+          "name": "DoramasFlix\nStreamtape",
+          "title": f"{title} {season}x{episode} • DoramasFlix",
+          "url": mp4_url,
+          "behaviorHints": {
+              "notWebReady": False,
+          },
+      })
+    if found_streams:
+      break
+
+  return found_streams
+
+
+# ---------------- ENDPOINT UNIFICADO (EN PARALELO Y ORDENADO) ----------------
+
+
+@app.get("/all/stream/{content_type}/{content_id}.json")
+async def stream_all(content_type: str, content_id: str):
+  parts = content_id.split(":")
+  imdb_id = parts[0]
+  season = int(parts[1]) if len(parts) > 1 else 0
+  episode = int(parts[2]) if len(parts) > 2 else 0
+
+  async with httpx.AsyncClient(timeout=20.0) as client:
+    title, year = await get_imdb_meta(client, content_type, imdb_id)
+    if not title:
+      return {
+          "streams": (
+              not_found_stream("LaMovie")
+              + not_found_stream("Hackstore.mx")
+              + not_found_stream("Hackstore.is")
+              + not_found_stream("DoramasFlix")
+          )
+      }
+
+    _, queries = await build_queries(client, imdb_id, title)
+
+    res_lamovie, res_hackstore, res_hackstore_is, res_doramas = (
+        await asyncio.gather(
+            fetch_source_streams(
+                client,
+                WP_SOURCES["lamovie"],
+                content_type,
+                title,
+                year,
+                queries,
+                season,
+                episode,
+            ),
+            fetch_source_streams(
+                client,
+                WP_SOURCES["hackstore"],
+                content_type,
+                title,
+                year,
+                queries,
+                season,
+                episode,
+            ),
+            fetch_hackstore_is_streams(
+                client, content_type, title, year, queries, season, episode
+            ),
+            fetch_doramasflix_streams(
+                client, content_type, title, year, queries, season, episode
+            ),
+            return_exceptions=True,
+        )
+    )
+
+    available = []
+    missing = []
+
+    for name, res in (
+        ("LaMovie", res_lamovie),
+        ("Hackstore.mx", res_hackstore),
+        ("Hackstore.is", res_hackstore_is),
+        ("DoramasFlix", res_doramas),
+    ):
+      if isinstance(res, list) and res:
+        available.extend(res)
+      else:
+        missing.extend(not_found_stream(name))
+
+    return {"streams": available + missing}
+
+
 # ---------------- ENDPOINTS STREAM SEPARADOS ----------------
 
 
@@ -699,4 +927,24 @@ async def stream_hackstore_is(content_type: str, content_id: str):
     )
     if not streams:
       return {"streams": not_found_stream("Hackstore.is")}
+    return {"streams": streams}
+
+
+@app.get("/doramasflix/stream/{content_type}/{content_id}.json")
+async def stream_doramasflix(content_type: str, content_id: str):
+  parts = content_id.split(":")
+  imdb_id = parts[0]
+  season = int(parts[1]) if len(parts) > 1 else 0
+  episode = int(parts[2]) if len(parts) > 2 else 0
+
+  async with httpx.AsyncClient(timeout=20.0) as client:
+    title, year = await get_imdb_meta(client, content_type, imdb_id)
+    if not title:
+      return {"streams": not_found_stream("DoramasFlix")}
+    _, queries = await build_queries(client, imdb_id, title)
+    streams = await fetch_doramasflix_streams(
+        client, content_type, title, year, queries, season, episode
+    )
+    if not streams:
+      return {"streams": not_found_stream("DoramasFlix")}
     return {"streams": streams}
