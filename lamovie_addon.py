@@ -126,7 +126,7 @@ def build_proxy_url(base_url: str, target_url: str, referer: str) -> str:
 def root():
   return {
       "status": "ok",
-      "version": "3.0.5",
+      "version": "3.0.6",
       "addons": {
           "Todos (independiente)": "/all/manifest.json",
           "LaMovie": "/lamovie/manifest.json",
@@ -141,7 +141,7 @@ def root():
 def make_manifest(addon_id: str, name: str, description: str):
   return {
       "id": addon_id,
-      "version": "3.0.5",
+      "version": "3.0.6",
       "name": name,
       "description": description,
       "resources": ["stream"],
@@ -1012,11 +1012,9 @@ async def fetch_seriesmetro_streams(
   else:
     path_pattern = r"https://www3\.seriesmetro\.net/(?:serie|series|anime|animes|capitulo)/[a-zA-Z0-9\-]+/?"
 
-  # Palabras clave estrictas del título original y traducción principal
-  strict_keywords = extract_keywords([title] + [q for q in queries[:1] if q != title], min_len=3)
-  if not strict_keywords:
-    strict_keywords = extract_keywords([title], min_len=2)
-
+  must_match_words = extract_keywords([title], min_len=3) or extract_keywords(
+      [title], min_len=2
+  )
   search_queries = [title] + [q for q in queries[:2] if q != title]
 
   for q in search_queries:
@@ -1042,8 +1040,8 @@ async def fetch_seriesmetro_streams(
           r"/(?:pelicula|serie|series|anime|animes|capitulo)/", url_lower
       )[-1]
       url_tokens = set(re.findall(r"[a-z0-9]+", slug_part))
-      hits = len(strict_keywords & url_tokens) if strict_keywords else 0
-      if strict_keywords and hits == 0:
+      hits = len(must_match_words & url_tokens) if must_match_words else 0
+      if must_match_words and hits == 0:
         continue
 
       years_in_url = set(re.findall(r"\b(19|20)\d{2}\b", url_lower))
@@ -1082,12 +1080,14 @@ async def fetch_seriesmetro_streams(
         else title
     )
 
-    page_title_words = extract_keywords([page_title], min_len=3)
-    if strict_keywords and page_title_words and not (strict_keywords & page_title_words):
+    page_title_words = extract_keywords([page_title], min_len=2)
+    if must_match_words and not (must_match_words & page_title_words):
       continue
 
     if content_type == "movie" and year:
-      years_in_title = set(re.findall(r"\b(19|20)\d{2}\b", normalize_text(page_title)))
+      years_in_title = set(
+          re.findall(r"\b(19|20)\d{2}\b", normalize_text(page_title))
+      )
       if years_in_title and year not in years_in_title:
         continue
 
