@@ -69,7 +69,7 @@ def not_found_stream(source_name: str):
 
 
 def unpack_js_packer(html: str) -> str:
-  """Desempaqueta eval(function(p,a,c,k,e,d)...) típico de Streamwish/Filemoon."""
+  """Desempaqueta eval(function(p,a,c,k,e,d)...) típico de Streamwish/mirrors."""
   match = re.search(
       r"eval\(function\(p,a,c,k,e,d\)\{.*?\}\('(.*?)',(\d+),(\d+),'(.*?)'\.split\('\|'\)",
       html,
@@ -115,7 +115,7 @@ def root():
 def make_manifest(addon_id: str, name: str, description: str):
   return {
       "id": addon_id,
-      "version": "2.4.0",
+      "version": "2.5.0",
       "name": name,
       "description": description,
       "resources": ["stream"],
@@ -210,7 +210,7 @@ async def get_spanish_titles(
         "https://query.wikidata.org/sparql",
         params={"query": sparql, "format": "json"},
         headers={
-            "User-Agent": "LaMovieAddon/2.4 (https://lamovie-addon.onrender.com)"
+            "User-Agent": "LaMovieAddon/2.5 (https://lamovie-addon.onrender.com)"
         },
         timeout=12.0,
     )
@@ -671,7 +671,7 @@ async def fetch_hackstore_is_streams(
   return found_streams
 
 
-# ---------------- EXTRACTORES DORAMASFLIX (STREAMWISH + STREAMTAPE + VOE) ----------------
+# ---------------- EXTRACTORES DORAMASFLIX (STREAMWISH GENÉRICO + STREAMTAPE) ----------------
 
 
 async def extract_streamwish_hls(client: httpx.AsyncClient, embed_url: str):
@@ -720,44 +720,6 @@ async def extract_streamtape_mp4(client: httpx.AsyncClient, embed_url: str):
   if url.startswith("//"):
     url = "https:" + url
   return url
-
-
-async def extract_voe_hls(client: httpx.AsyncClient, embed_url: str):
-  headers = {"User-Agent": USER_AGENT, "Referer": "https://doramasflix.io/"}
-  resp = await client.get(embed_url, headers=headers, follow_redirects=True)
-  if resp.status_code != 200:
-    return None
-
-  html = resp.text
-
-  redir = re.search(
-      r"window\.location\.href\s*=\s*['\"](https?://[^'\"]+)['\"]", html
-  )
-  if redir:
-    resp = await client.get(
-        redir.group(1), headers=headers, follow_redirects=True
-    )
-    if resp.status_code != 200:
-      return None
-    html = resp.text
-
-  hls_match = re.search(r"['\"]hls['\"]\s*:\s*['\"]([^'\"]+)['\"]", html)
-  if hls_match:
-    val = hls_match.group(1)
-    if val.startswith("http"):
-      return val
-    try:
-      decoded = base64.b64decode(val).decode("utf-8", errors="ignore")
-      if decoded.startswith("http"):
-        return decoded
-    except Exception:
-      pass
-
-  m3u8_match = re.search(r"https?://[^\s'\"<>]+\.m3u8[^\s'\"<>]*", html)
-  if m3u8_match:
-    return m3u8_match.group(0)
-
-  return None
 
 
 async def resolve_embedshortener(
@@ -813,6 +775,8 @@ async def fetch_doramasflix_streams(
     if slug and slug not in candidate_slugs:
       candidate_slugs.append(slug)
 
+  skip_domains = ("primeload.co", "voe.sx", "bysefujedu.com")
+
   for slug in candidate_slugs:
     ep_url = f"{base_url}/capitulos/{slug}-{season}x{episode}"
     try:
@@ -838,27 +802,11 @@ async def fetch_doramasflix_streams(
         iframe_url = await resolve_embedshortener(client, s_url)
       except Exception:
         continue
-      if not iframe_url:
+      if not iframe_url or any(d in iframe_url for d in skip_domains):
         continue
 
-      # Streamwish (ghbrisk.com y mirrors)
-      if any(d in iframe_url for d in ("ghbrisk.com", "streamwish", "swdyu", "wishembed")):
-        try:
-          hls_url = await extract_streamwish_hls(client, iframe_url)
-        except Exception:
-          continue
-        if hls_url:
-          found_streams.append({
-              "name": "DoramasFlix\nStreamwish",
-              "title": f"{title} {season}x{episode} • DoramasFlix (HLS)",
-              "url": hls_url,
-              "behaviorHints": {
-                  "notWebReady": False,
-              },
-          })
-
       # Streamtape
-      elif "streamtape.com" in iframe_url:
+      if "streamtape.com" in iframe_url:
         try:
           mp4_url = await extract_streamtape_mp4(client, iframe_url)
         except Exception:
@@ -871,16 +819,16 @@ async def fetch_doramasflix_streams(
               "behaviorHints": {"notWebReady": False},
           })
 
-      # VOE
-      elif "voe.sx" in iframe_url:
+      # Cualquier mirror de Streamwish (ghbrisk.com, do7go.com, etc.)
+      else:
         try:
-          hls_url = await extract_voe_hls(client, iframe_url)
+          hls_url = await extract_streamwish_hls(client, iframe_url)
         except Exception:
           continue
         if hls_url:
           found_streams.append({
-              "name": "DoramasFlix\nVOE",
-              "title": f"{title} {season}x{episode} • DoramasFlix (VOE)",
+              "name": "DoramasFlix\nStreamwish",
+              "title": f"{title} {season}x{episode} • DoramasFlix (HLS)",
               "url": hls_url,
               "behaviorHints": {"notWebReady": False},
           })
@@ -899,6 +847,7 @@ async def debug_doramasflix(slug: str, season: int, episode: int):
   base_url = "https://doramasflix.io"
   ep_url = f"{base_url}/capitulos/{slug}-{season}x{episode}"
   headers = {"User-Agent": USER_AGENT, "Referer": f"{base_url}/"}
+  skip_domains = ("primeload.co", "voe.sx", "bysefujedu.com")
   async with httpx.AsyncClient(timeout=20.0) as client:
     r = await client.get(ep_url, headers=headers, follow_redirects=True)
     short_links = list(
@@ -913,12 +862,11 @@ async def debug_doramasflix(slug: str, season: int, episode: int):
     for s_url in short_links:
       iframe_url = await resolve_embedshortener(client, s_url)
       video_url = None
-      if iframe_url and any(d in iframe_url for d in ("ghbrisk.com", "streamwish", "swdyu", "wishembed")):
-        video_url = await extract_streamwish_hls(client, iframe_url)
-      elif iframe_url and "streamtape.com" in iframe_url:
-        video_url = await extract_streamtape_mp4(client, iframe_url)
-      elif iframe_url and "voe.sx" in iframe_url:
-        video_url = await extract_voe_hls(client, iframe_url)
+      if iframe_url and not any(d in iframe_url for d in skip_domains):
+        if "streamtape.com" in iframe_url:
+          video_url = await extract_streamtape_mp4(client, iframe_url)
+        else:
+          video_url = await extract_streamwish_hls(client, iframe_url)
       results.append({"iframe_url": iframe_url, "video_url": video_url})
     return {
         "ep_url": ep_url,
