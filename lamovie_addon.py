@@ -278,7 +278,7 @@ async def get_streams(content_type: str, content_id: str):
 
         _, queries = await build_queries(client, imdb_id, title)
 
-        expected_type = "movies" if content_type == "movie" else "tvshows"
+        expected_types = {"movies"} if content_type == "movie" else {"tvshows", "animes"}
         candidates = []
         seen_ids = set()
 
@@ -295,7 +295,7 @@ async def get_streams(content_type: str, content_id: str):
                 pid = p.get("_id")
                 if not pid or pid in seen_ids:
                     continue
-                if p.get("type") == expected_type:
+                if p.get("type") in expected_types:
                     seen_ids.add(pid)
                     candidates.append(p)
 
