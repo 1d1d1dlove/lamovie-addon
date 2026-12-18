@@ -126,7 +126,7 @@ def build_proxy_url(base_url: str, target_url: str, referer: str) -> str:
 def root():
   return {
       "status": "ok",
-      "version": "3.0.6",
+      "version": "3.0.7",
       "addons": {
           "Todos (independiente)": "/all/manifest.json",
           "LaMovie": "/lamovie/manifest.json",
@@ -141,7 +141,7 @@ def root():
 def make_manifest(addon_id: str, name: str, description: str):
   return {
       "id": addon_id,
-      "version": "3.0.6",
+      "version": "3.0.7",
       "name": name,
       "description": description,
       "resources": ["stream"],
@@ -508,6 +508,7 @@ async def fetch_source_streams(
       {"movies"} if content_type == "movie" else {"tvshows", "animes"}
   )
   candidates = []
+  fallback_candidates = []
   seen_ids = set()
 
   for q in queries[:4]:
@@ -529,27 +530,29 @@ async def fetch_source_streams(
       if p.get("type") not in expected_types:
         continue
 
+      seen_ids.add(pid)
       rel_date = str(p.get("release_date", ""))
       year_match = bool(year and year in rel_date)
       has_other_year = bool(
           year and re.search(r"\b(19|20)\d{2}\b", rel_date) and not year_match
       )
+
       if content_type == "movie" and has_other_year:
+        fallback_candidates.append(p)
         continue
 
-      seen_ids.add(pid)
       score = (1 if year_match else 0,)
       candidates.append((score, p))
 
   candidates.sort(key=lambda x: x[0], reverse=True)
-  ordered_candidates = [p for _, p in candidates]
+  ordered_candidates = [p for _, p in candidates] + fallback_candidates
 
   if not ordered_candidates:
     return found_streams
 
   player_headers = get_source_headers(source, with_auth=True)
 
-  for chosen in ordered_candidates[:5]:
+  for chosen in ordered_candidates[:6]:
     post_id = chosen.get("_id")
     target_id = post_id
 
@@ -1015,7 +1018,7 @@ async def fetch_seriesmetro_streams(
   must_match_words = extract_keywords([title], min_len=3) or extract_keywords(
       [title], min_len=2
   )
-  search_queries = [title] + [q for q in queries[:2] if q != title]
+  search_queries = [title] + [q for q in queries[:3] if q != title]
 
   for q in search_queries:
     try:
@@ -1046,8 +1049,6 @@ async def fetch_seriesmetro_streams(
 
       years_in_url = set(re.findall(r"\b(19|20)\d{2}\b", url_lower))
       has_year = bool(year and year in url_lower)
-      if content_type == "movie" and year and years_in_url and year not in years_in_url:
-        continue
 
       seen_urls.add(clean_url)
       score = (hits, 1 if has_year else 0)
@@ -1056,7 +1057,7 @@ async def fetch_seriesmetro_streams(
   scored_candidates.sort(key=lambda x: x[0], reverse=True)
   candidates = [u for _, u in scored_candidates]
 
-  for page_url in candidates[:3]:
+  for page_url in candidates[:4]:
     target_url = page_url
     try:
       page_resp = await client.get(
@@ -1083,13 +1084,6 @@ async def fetch_seriesmetro_streams(
     page_title_words = extract_keywords([page_title], min_len=2)
     if must_match_words and not (must_match_words & page_title_words):
       continue
-
-    if content_type == "movie" and year:
-      years_in_title = set(
-          re.findall(r"\b(19|20)\d{2}\b", normalize_text(page_title))
-      )
-      if years_in_title and year not in years_in_title:
-        continue
 
     already_on_ep = False
     if content_type == "series":
