@@ -9,7 +9,12 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response, StreamingResponse
 import httpx
 
-app = FastAPI(title="LaMovie / Hackstore / Hackstore.is / DoramasFlix / SeriesMetro Addons")
+app = FastAPI(
+    title=(
+        "LaMovie / Hackstore / Hackstore.is / DoramasFlix / SeriesMetro /"
+        " AnimeAV1 Addons"
+    )
+)
 
 app.add_middleware(
     CORSMiddleware,
@@ -43,9 +48,31 @@ WP_SOURCES = {
 }
 
 STOPWORDS = {
-    "los", "las", "del", "una", "uno", "por", "para", "con", "sin",
-    "the", "and", "for", "from", "with", "that", "this", "ver", "pelicula",
-    "completa", "espanol", "latino", "online", "gratis", "seriesmetro",
+    "los",
+    "las",
+    "del",
+    "una",
+    "uno",
+    "por",
+    "para",
+    "con",
+    "sin",
+    "the",
+    "and",
+    "for",
+    "from",
+    "with",
+    "that",
+    "this",
+    "ver",
+    "pelicula",
+    "completa",
+    "espanol",
+    "latino",
+    "online",
+    "gratis",
+    "seriesmetro",
+    "animeav1",
 }
 
 DORAMAS_SLUG_ALIASES = {
@@ -126,7 +153,7 @@ def build_proxy_url(base_url: str, target_url: str, referer: str) -> str:
 def root():
   return {
       "status": "ok",
-      "version": "3.0.7",
+      "version": "3.0.8",
       "addons": {
           "Todos (independiente)": "/all/manifest.json",
           "LaMovie": "/lamovie/manifest.json",
@@ -134,6 +161,7 @@ def root():
           "Hackstore.is": "/hackstore-is/manifest.json",
           "DoramasFlix": "/doramasflix/manifest.json",
           "SeriesMetro": "/seriesmetro/manifest.json",
+          "AnimeAV1": "/animeav1/manifest.json",
       },
   }
 
@@ -141,7 +169,7 @@ def root():
 def make_manifest(addon_id: str, name: str, description: str):
   return {
       "id": addon_id,
-      "version": "3.0.7",
+      "version": "3.0.8",
       "name": name,
       "description": description,
       "resources": ["stream"],
@@ -178,7 +206,9 @@ async def proxy_hls(request: Request, url: str, ref: str = ""):
     async with httpx.AsyncClient(timeout=25.0, follow_redirects=True) as client:
       resp = await client.get(url, headers=headers)
     if resp.status_code >= 400:
-      raise HTTPException(status_code=resp.status_code, detail="Error en origen HLS")
+      raise HTTPException(
+          status_code=resp.status_code, detail="Error en origen HLS"
+      )
 
     final_url = str(resp.url)
     rewritten_lines = []
@@ -187,9 +217,11 @@ async def proxy_hls(request: Request, url: str, ref: str = ""):
       if not stripped:
         rewritten_lines.append(line)
       elif stripped.startswith("#"):
+
         def replace_uri(m):
           abs_u = urljoin(final_url, m.group(1))
           return f'URI="{build_proxy_url(base_url, abs_u, referer)}"'
+
         rewritten_lines.append(re.sub(r'URI="([^"]+)"', replace_uri, line))
       else:
         abs_u = urljoin(final_url, stripped)
@@ -239,7 +271,10 @@ def manifest_all():
   return make_manifest(
       "org.carol.all",
       "Latino All-in-One",
-      "LaMovie, Hackstore.mx, Hackstore.is, DoramasFlix y SeriesMetro (solo disponibles)",
+      (
+          "LaMovie, Hackstore.mx, Hackstore.is, DoramasFlix, SeriesMetro y"
+          " AnimeAV1"
+      ),
   )
 
 
@@ -286,6 +321,15 @@ def manifest_seriesmetro():
       "org.carol.seriesmetro",
       "SeriesMetro Latino",
       "Streams desde SeriesMetro (Fastream HLS)",
+  )
+
+
+@app.get("/animeav1/manifest.json")
+def manifest_animeav1():
+  return make_manifest(
+      "org.carol.animeav1",
+      "AnimeAV1",
+      "Streams de anime desde AnimeAV1",
   )
 
 
@@ -849,7 +893,7 @@ async def extract_streamtape_mp4(client: httpx.AsyncClient, embed_url: str):
   token_part = match.group(2)
   subs = match.group(3) or ""
   for s in re.findall(r"\.substring\((\d+)\)", subs):
-    token_part = token_part[int(s):]
+    token_part = token_part[int(s) :]
 
   url = f"{base_part}{token_part}&stream=1"
   if url.startswith("//"):
@@ -858,7 +902,9 @@ async def extract_streamtape_mp4(client: httpx.AsyncClient, embed_url: str):
   parsed = urlparse(url)
   if "streamtape." not in parsed.netloc or "/get_video" not in parsed.path:
     return None
-  url = url.replace(f"{parsed.scheme}://{parsed.netloc}", "https://streamtape.com", 1)
+  url = url.replace(
+      f"{parsed.scheme}://{parsed.netloc}", "https://streamtape.com", 1
+  )
   return url
 
 
@@ -964,7 +1010,9 @@ async def fetch_doramasflix_streams(
           })
       else:
         try:
-          hls_url = await extract_streamwish_hls(client, iframe_url, f"{base_url}/")
+          hls_url = await extract_streamwish_hls(
+              client, iframe_url, f"{base_url}/"
+          )
         except Exception:
           continue
         if hls_url:
@@ -1047,7 +1095,6 @@ async def fetch_seriesmetro_streams(
       if must_match_words and hits == 0:
         continue
 
-      years_in_url = set(re.findall(r"\b(19|20)\d{2}\b", url_lower))
       has_year = bool(year and year in url_lower)
 
       seen_urls.add(clean_url)
@@ -1088,7 +1135,9 @@ async def fetch_seriesmetro_streams(
     already_on_ep = False
     if content_type == "series":
       if "/capitulo/" in target_url.lower():
-        if re.search(rf"temporada-{season}-capitulo-{episode}\b", target_url.lower()):
+        if re.search(
+            rf"temporada-{season}-capitulo-{episode}\b", target_url.lower()
+        ):
           already_on_ep = True
 
       if not already_on_ep:
@@ -1148,13 +1197,17 @@ async def fetch_seriesmetro_streams(
     ):
       clean_label = re.sub(r"<[^>]+>", " ", label_raw)
       clean_label = re.sub(r"\s+", " ", clean_label).strip()
-      clean_label = re.sub(r"^Opcion\s*\d+\s*-?\s*", "", clean_label, flags=re.IGNORECASE).strip()
+      clean_label = re.sub(
+          r"^Opcion\s*\d+\s*-?\s*", "", clean_label, flags=re.IGNORECASE
+      ).strip()
       if clean_label:
         option_labels[idx_str] = clean_label
 
     for tr_url in trembed_urls[:5]:
       m_idx = re.search(r"[?&]trembed=(\d+)", tr_url)
-      opt_label = option_labels.get(m_idx.group(1), "Latino") if m_idx else "Latino"
+      opt_label = (
+          option_labels.get(m_idx.group(1), "Latino") if m_idx else "Latino"
+      )
       try:
         tr_resp = await client.get(
             tr_url,
@@ -1185,17 +1238,233 @@ async def fetch_seriesmetro_streams(
 
       for emb in embed_candidates[:3]:
         try:
-          hls_url = await extract_streamwish_hls(client, emb, str(tr_resp.url))
+          hls_url = await extract_streamwish_hls(
+              client, emb, str(tr_resp.url)
+          )
         except Exception:
           continue
         if hls_url:
           parsed = urlparse(emb)
-          ref = f"{parsed.scheme}://{parsed.netloc}/" if parsed.netloc else f"{base_url}/"
+          ref = (
+              f"{parsed.scheme}://{parsed.netloc}/"
+              if parsed.netloc
+              else f"{base_url}/"
+          )
           proxied = build_proxy_url(proxy_base_url, hls_url, ref)
           if not any(s["url"] == proxied for s in found_streams):
             found_streams.append({
                 "name": f"SeriesMetro\n{opt_label}",
                 "title": f"{page_title} • {opt_label} (Fastream Proxy)",
+                "url": proxied,
+                "behaviorHints": {"notWebReady": False},
+            })
+
+    if found_streams:
+      break
+
+  return found_streams
+
+
+# ---------------- EXTRACTOR HTML / API (ANIMEAV1) ----------------
+
+
+async def fetch_animeav1_streams(
+    client: httpx.AsyncClient,
+    content_type: str,
+    title: str,
+    year: str,
+    queries: list,
+    season: int,
+    episode: int,
+    proxy_base_url: str,
+):
+  found_streams = []
+  base_url = "https://animeav1.com"
+  api_headers = {
+      "User-Agent": USER_AGENT,
+      "Accept": "application/json, text/plain, */*",
+      "Content-Type": "application/json",
+      "Origin": base_url,
+      "Referer": f"{base_url}/",
+  }
+  html_headers = {
+      "User-Agent": USER_AGENT,
+      "Accept": (
+          "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
+      ),
+      "Referer": f"{base_url}/",
+  }
+
+  must_match_words = extract_keywords([title], min_len=3) or extract_keywords(
+      [title], min_len=2
+  )
+  all_words = extract_keywords([title] + queries[:4], min_len=3) or must_match_words
+
+  seen_slugs = set()
+  scored_candidates = []
+  search_queries = [title] + [q for q in queries[:3] if q != title]
+
+  for q in search_queries:
+    try:
+      r = await client.post(
+          f"{base_url}/api/search",
+          json={"query": q},
+          headers=api_headers,
+          follow_redirects=True,
+      )
+    except Exception:
+      continue
+    if r.status_code != 200:
+      continue
+
+    try:
+      items = r.json()
+    except Exception:
+      items = []
+    if isinstance(items, dict):
+      items = items.get("results") or items.get("data") or []
+    if not isinstance(items, list):
+      continue
+
+    for item in items:
+      if not isinstance(item, dict):
+        continue
+      slug = (item.get("slug") or "").strip().strip("/")
+      item_title = item.get("title") or ""
+      if not slug or slug in seen_slugs:
+        continue
+
+      slug_tokens = set(re.findall(r"[a-z0-9]+", normalize_text(slug)))
+      title_tokens = set(re.findall(r"[a-z0-9]+", normalize_text(item_title)))
+      combined_tokens = slug_tokens | title_tokens
+
+      hits = len(all_words & combined_tokens) if all_words else 0
+      strict_hit = (
+          bool(must_match_words & combined_tokens) if must_match_words else True
+      )
+      if all_words and hits == 0:
+        continue
+
+      seen_slugs.add(slug)
+      score = (1 if strict_hit else 0, hits)
+      scored_candidates.append((score, slug, item_title))
+
+  scored_candidates.sort(key=lambda x: x[0], reverse=True)
+
+  for _, slug, item_title in scored_candidates[:4]:
+    ep_num = episode if (content_type == "series" and episode > 0) else 1
+    target_urls = [
+        f"{base_url}/media/{slug}/{ep_num}",
+        f"{base_url}/media/{slug}",
+    ]
+
+    page_html = ""
+    target_url = target_urls[0]
+    for cand_url in target_urls:
+      try:
+        resp = await client.get(
+            cand_url, headers=html_headers, follow_redirects=True
+        )
+      except Exception:
+        continue
+      if resp.status_code == 200 and "<html" in resp.text.lower():
+        target_url = str(resp.url)
+        page_html = resp.text
+        break
+
+    if not page_html:
+      continue
+
+    title_match = re.search(
+        r'<meta property=["\']og:title["\'] content=["\']([^"\']+)["\']',
+        page_html,
+    )
+    page_title = (
+        html_lib.unescape(title_match.group(1))
+        .replace(" - AnimeAV1", "")
+        .replace(" | AnimeAV1", "")
+        .strip()
+        if title_match
+        else (item_title or title)
+    )
+
+    unescaped_blob = html_lib.unescape(page_html).replace("\\/", "/")
+    raw_links = []
+    for u in re.findall(r"https?://[^\s'\"<>\\]+", unescaped_blob):
+      cleaned = u.rstrip("\\\"',;)")
+      if base_url in cleaned:
+        continue
+      if any(
+          host in cleaned.lower()
+          for host in (
+              ".m3u8",
+              ".mp4",
+              "streamwish",
+              "fastream",
+              "streamtape",
+              "mp4upload",
+              "uqload",
+              "filemoon",
+              "dood",
+              "voe",
+              "yourupload",
+              "sendvid",
+              "ok.ru",
+              "mega.nz",
+              "mediafire",
+          )
+      ):
+        if cleaned not in raw_links:
+          raw_links.append(cleaned)
+
+    ep_tag = f" {season}x{episode}" if content_type == "series" else ""
+
+    for emb in raw_links[:6]:
+      parsed = urlparse(emb)
+      host_label = parsed.netloc.replace("www.", "") or "AnimeAV1"
+
+      if ".m3u8" in emb.lower():
+        ref = (
+            f"{parsed.scheme}://{parsed.netloc}/"
+            if parsed.netloc
+            else f"{base_url}/"
+        )
+        proxied = build_proxy_url(proxy_base_url, emb, ref)
+        if not any(s["url"] == proxied for s in found_streams):
+          found_streams.append({
+              "name": f"AnimeAV1\n{host_label}",
+              "title": f"{page_title}{ep_tag} • AnimeAV1 (HLS Proxy)",
+              "url": proxied,
+              "behaviorHints": {"notWebReady": False},
+          })
+      elif "streamtape." in host_label:
+        try:
+          mp4_url = await extract_streamtape_mp4(client, emb)
+        except Exception:
+          mp4_url = None
+        if mp4_url and not any(s["url"] == mp4_url for s in found_streams):
+          found_streams.append({
+              "name": "AnimeAV1\nStreamtape",
+              "title": f"{page_title}{ep_tag} • AnimeAV1",
+              "url": mp4_url,
+              "behaviorHints": {"notWebReady": False},
+          })
+      else:
+        try:
+          hls_url = await extract_streamwish_hls(client, emb, target_url)
+        except Exception:
+          hls_url = None
+        if hls_url:
+          ref = (
+              f"{parsed.scheme}://{parsed.netloc}/"
+              if parsed.netloc
+              else f"{base_url}/"
+          )
+          proxied = build_proxy_url(proxy_base_url, hls_url, ref)
+          if not any(s["url"] == proxied for s in found_streams):
+            found_streams.append({
+                "name": f"AnimeAV1\n{host_label}",
+                "title": f"{page_title}{ep_tag} • AnimeAV1 (HLS Proxy)",
                 "url": proxied,
                 "behaviorHints": {"notWebReady": False},
             })
@@ -1291,6 +1560,19 @@ async def stream_all(request: Request, content_type: str, content_id: str):
             ),
             9.0,
         ),
+        run_with_limit(
+            fetch_animeav1_streams(
+                client,
+                content_type,
+                title,
+                year,
+                queries,
+                season,
+                episode,
+                proxy_base_url,
+            ),
+            9.0,
+        ),
     )
 
     streams = []
@@ -1373,7 +1655,9 @@ async def stream_hackstore_is(content_type: str, content_id: str):
 
 
 @app.get("/doramasflix/stream/{content_type}/{content_id}.json")
-async def stream_doramasflix(request: Request, content_type: str, content_id: str):
+async def stream_doramasflix(
+    request: Request, content_type: str, content_id: str
+):
   parts = content_id.split(":")
   imdb_id = parts[0]
   season = int(parts[1]) if len(parts) > 1 else 0
@@ -1400,7 +1684,9 @@ async def stream_doramasflix(request: Request, content_type: str, content_id: st
 
 
 @app.get("/seriesmetro/stream/{content_type}/{content_id}.json")
-async def stream_seriesmetro(request: Request, content_type: str, content_id: str):
+async def stream_seriesmetro(
+    request: Request, content_type: str, content_id: str
+):
   parts = content_id.split(":")
   imdb_id = parts[0]
   season = int(parts[1]) if len(parts) > 1 else 0
@@ -1413,6 +1699,34 @@ async def stream_seriesmetro(request: Request, content_type: str, content_id: st
       return {"streams": []}
     _, queries = await build_queries(client, imdb_id, title)
     streams = await fetch_seriesmetro_streams(
+        client,
+        content_type,
+        title,
+        year,
+        queries,
+        season,
+        episode,
+        proxy_base_url,
+    )
+    return {"streams": streams}
+
+
+@app.get("/animeav1/stream/{content_type}/{content_id}.json")
+async def stream_animeav1(
+    request: Request, content_type: str, content_id: str
+):
+  parts = content_id.split(":")
+  imdb_id = parts[0]
+  season = int(parts[1]) if len(parts) > 1 else 0
+  episode = int(parts[2]) if len(parts) > 2 else 0
+  proxy_base_url = str(request.base_url).rstrip("/")
+
+  async with httpx.AsyncClient(timeout=20.0) as client:
+    title, year = await get_imdb_meta(client, content_type, imdb_id)
+    if not title:
+      return {"streams": []}
+    _, queries = await build_queries(client, imdb_id, title)
+    streams = await fetch_animeav1_streams(
         client,
         content_type,
         title,
