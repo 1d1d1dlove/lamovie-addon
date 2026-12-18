@@ -153,7 +153,7 @@ def build_proxy_url(base_url: str, target_url: str, referer: str) -> str:
 def root():
   return {
       "status": "ok",
-      "version": "3.0.9",
+      "version": "3.1.0",
       "addons": {
           "Todos (independiente)": "/all/manifest.json",
           "LaMovie": "/lamovie/manifest.json",
@@ -169,7 +169,7 @@ def root():
 def make_manifest(addon_id: str, name: str, description: str):
   return {
       "id": addon_id,
-      "version": "3.0.9",
+      "version": "3.1.0",
       "name": name,
       "description": description,
       "resources": ["stream"],
@@ -200,7 +200,10 @@ async def proxy_hls(request: Request, url: str, ref: str = ""):
     headers["Range"] = request.headers["range"]
 
   base_url = str(request.base_url).rstrip("/")
-  is_m3u8 = ".m3u8" in url.lower() or "player.zilla-networks.com/m3u8/" in url.lower()
+  is_m3u8 = (
+      ".m3u8" in url.lower()
+      or "player.zilla-networks.com/m3u8/" in url.lower()
+  )
 
   if is_m3u8:
     async with httpx.AsyncClient(timeout=25.0, follow_redirects=True) as client:
@@ -1298,7 +1301,9 @@ async def fetch_animeav1_streams(
   must_match_words = extract_keywords([title], min_len=3) or extract_keywords(
       [title], min_len=2
   )
-  all_words = extract_keywords([title] + queries[:4], min_len=3) or must_match_words
+  all_words = (
+      extract_keywords([title] + queries[:4], min_len=3) or must_match_words
+  )
 
   seen_slugs = set()
   scored_candidates = []
@@ -1391,7 +1396,7 @@ async def fetch_animeav1_streams(
     unescaped_blob = html_lib.unescape(page_html).replace("\\/", "/")
     ep_tag = f" {season}x{episode}" if content_type == "series" else ""
 
-    # 1) Zilla Networks (play / embed / m3u8)
+    # 1) Zilla Networks directo (sin proxy para evitar 403 en /segs/)
     zilla_hashes = list(
         dict.fromkeys(
             re.findall(
@@ -1402,12 +1407,11 @@ async def fetch_animeav1_streams(
     )
     for z_hash in zilla_hashes[:3]:
       m3u8_url = f"https://player.zilla-networks.com/m3u8/{z_hash}"
-      proxied = build_proxy_url(proxy_base_url, m3u8_url, f"{base_url}/")
-      if not any(s["url"] == proxied for s in found_streams):
+      if not any(s["url"] == m3u8_url for s in found_streams):
         found_streams.append({
             "name": "AnimeAV1\nZilla HLS",
-            "title": f"{page_title}{ep_tag} • AnimeAV1 (HLS Proxy)",
-            "url": proxied,
+            "title": f"{page_title}{ep_tag} • AnimeAV1 (Directo)",
+            "url": m3u8_url,
             "behaviorHints": {"notWebReady": False},
         })
 
