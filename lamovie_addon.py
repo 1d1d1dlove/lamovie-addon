@@ -153,7 +153,7 @@ def build_proxy_url(base_url: str, target_url: str, referer: str) -> str:
 def root():
   return {
       "status": "ok",
-      "version": "3.1.0",
+      "version": "3.1.1",
       "addons": {
           "Todos (independiente)": "/all/manifest.json",
           "LaMovie": "/lamovie/manifest.json",
@@ -169,7 +169,7 @@ def root():
 def make_manifest(addon_id: str, name: str, description: str):
   return {
       "id": addon_id,
-      "version": "3.1.0",
+      "version": "3.1.1",
       "name": name,
       "description": description,
       "resources": ["stream"],
@@ -1396,7 +1396,7 @@ async def fetch_animeav1_streams(
     unescaped_blob = html_lib.unescape(page_html).replace("\\/", "/")
     ep_tag = f" {season}x{episode}" if content_type == "series" else ""
 
-    # 1) Zilla Networks directo (sin proxy para evitar 403 en /segs/)
+    # 1) Zilla Networks directo con proxyHeaders para evitar HTTP 403 en Nuvio
     zilla_hashes = list(
         dict.fromkeys(
             re.findall(
@@ -1412,7 +1412,16 @@ async def fetch_animeav1_streams(
             "name": "AnimeAV1\nZilla HLS",
             "title": f"{page_title}{ep_tag} • AnimeAV1 (Directo)",
             "url": m3u8_url,
-            "behaviorHints": {"notWebReady": False},
+            "behaviorHints": {
+                "notWebReady": True,
+                "proxyHeaders": {
+                    "request": {
+                        "Referer": "https://player.zilla-networks.com/",
+                        "Origin": "https://player.zilla-networks.com",
+                        "User-Agent": USER_AGENT,
+                    }
+                },
+            },
         })
 
     # 2) Fallback a otros embeds si no hubo Zilla
