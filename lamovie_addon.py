@@ -153,7 +153,7 @@ def build_proxy_url(base_url: str, target_url: str, referer: str) -> str:
 def root():
   return {
       "status": "ok",
-      "version": "3.0.8",
+      "version": "3.0.9",
       "addons": {
           "Todos (independiente)": "/all/manifest.json",
           "LaMovie": "/lamovie/manifest.json",
@@ -169,7 +169,7 @@ def root():
 def make_manifest(addon_id: str, name: str, description: str):
   return {
       "id": addon_id,
-      "version": "3.0.8",
+      "version": "3.0.9",
       "name": name,
       "description": description,
       "resources": ["stream"],
@@ -200,7 +200,7 @@ async def proxy_hls(request: Request, url: str, ref: str = ""):
     headers["Range"] = request.headers["range"]
 
   base_url = str(request.base_url).rstrip("/")
-  is_m3u8 = ".m3u8" in url.lower()
+  is_m3u8 = ".m3u8" in url.lower() or "player.zilla-networks.com/m3u8/" in url.lower()
 
   if is_m3u8:
     async with httpx.AsyncClient(timeout=25.0, follow_redirects=True) as client:
@@ -1389,78 +1389,66 @@ async def fetch_animeav1_streams(
     )
 
     unescaped_blob = html_lib.unescape(page_html).replace("\\/", "/")
-    raw_links = []
-    for u in re.findall(r"https?://[^\s'\"<>\\]+", unescaped_blob):
-      cleaned = u.rstrip("\\\"',;)")
-      if base_url in cleaned:
-        continue
-      if any(
-          host in cleaned.lower()
-          for host in (
-              ".m3u8",
-              ".mp4",
-              "streamwish",
-              "fastream",
-              "streamtape",
-              "mp4upload",
-              "uqload",
-              "filemoon",
-              "dood",
-              "voe",
-              "yourupload",
-              "sendvid",
-              "ok.ru",
-              "mega.nz",
-              "mediafire",
-          )
-      ):
-        if cleaned not in raw_links:
-          raw_links.append(cleaned)
-
     ep_tag = f" {season}x{episode}" if content_type == "series" else ""
 
-    for emb in raw_links[:6]:
-      parsed = urlparse(emb)
-      host_label = parsed.netloc.replace("www.", "") or "AnimeAV1"
-
-      if ".m3u8" in emb.lower():
-        ref = (
-            f"{parsed.scheme}://{parsed.netloc}/"
-            if parsed.netloc
-            else f"{base_url}/"
+    # 1) Zilla Networks (play / embed / m3u8)
+    zilla_hashes = list(
+        dict.fromkeys(
+            re.findall(
+                r"https?://player\.zilla-networks\.com/(?:play|embed|m3u8)/([a-zA-Z0-9_-]+)",
+                unescaped_blob,
+            )
         )
-        proxied = build_proxy_url(proxy_base_url, emb, ref)
-        if not any(s["url"] == proxied for s in found_streams):
-          found_streams.append({
-              "name": f"AnimeAV1\n{host_label}",
-              "title": f"{page_title}{ep_tag} • AnimeAV1 (HLS Proxy)",
-              "url": proxied,
-              "behaviorHints": {"notWebReady": False},
-          })
-      elif "streamtape." in host_label:
-        try:
-          mp4_url = await extract_streamtape_mp4(client, emb)
-        except Exception:
-          mp4_url = None
-        if mp4_url and not any(s["url"] == mp4_url for s in found_streams):
-          found_streams.append({
-              "name": "AnimeAV1\nStreamtape",
-              "title": f"{page_title}{ep_tag} • AnimeAV1",
-              "url": mp4_url,
-              "behaviorHints": {"notWebReady": False},
-          })
-      else:
-        try:
-          hls_url = await extract_streamwish_hls(client, emb, target_url)
-        except Exception:
-          hls_url = None
-        if hls_url:
+    )
+    for z_hash in zilla_hashes[:3]:
+      m3u8_url = f"https://player.zilla-networks.com/m3u8/{z_hash}"
+      proxied = build_proxy_url(proxy_base_url, m3u8_url, f"{base_url}/")
+      if not any(s["url"] == proxied for s in found_streams):
+        found_streams.append({
+            "name": "AnimeAV1\nZilla HLS",
+            "title": f"{page_title}{ep_tag} • AnimeAV1 (HLS Proxy)",
+            "url": proxied,
+            "behaviorHints": {"notWebReady": False},
+        })
+
+    # 2) Fallback a otros embeds si no hubo Zilla
+    if not found_streams:
+      raw_links = []
+      for u in re.findall(r"https?://[^\s'\"<>\\]+", unescaped_blob):
+        cleaned = u.rstrip("\\\"',;)")
+        if base_url in cleaned:
+          continue
+        if any(
+            host in cleaned.lower()
+            for host in (
+                ".m3u8",
+                ".mp4",
+                "streamwish",
+                "fastream",
+                "streamtape",
+                "mp4upload",
+                "uqload",
+                "filemoon",
+                "dood",
+                "voe",
+                "yourupload",
+                "sendvid",
+                "ok.ru",
+            )
+        ):
+          if cleaned not in raw_links:
+            raw_links.append(cleaned)
+
+      for emb in raw_links[:6]:
+        parsed = urlparse(emb)
+        host_label = parsed.netloc.replace("www.", "") or "AnimeAV1"
+        if ".m3u8" in emb.lower():
           ref = (
               f"{parsed.scheme}://{parsed.netloc}/"
               if parsed.netloc
               else f"{base_url}/"
           )
-          proxied = build_proxy_url(proxy_base_url, hls_url, ref)
+          proxied = build_proxy_url(proxy_base_url, emb, ref)
           if not any(s["url"] == proxied for s in found_streams):
             found_streams.append({
                 "name": f"AnimeAV1\n{host_label}",
@@ -1468,6 +1456,37 @@ async def fetch_animeav1_streams(
                 "url": proxied,
                 "behaviorHints": {"notWebReady": False},
             })
+        elif "streamtape." in host_label:
+          try:
+            mp4_url = await extract_streamtape_mp4(client, emb)
+          except Exception:
+            mp4_url = None
+          if mp4_url and not any(s["url"] == mp4_url for s in found_streams):
+            found_streams.append({
+                "name": "AnimeAV1\nStreamtape",
+                "title": f"{page_title}{ep_tag} • AnimeAV1",
+                "url": mp4_url,
+                "behaviorHints": {"notWebReady": False},
+            })
+        else:
+          try:
+            hls_url = await extract_streamwish_hls(client, emb, target_url)
+          except Exception:
+            hls_url = None
+          if hls_url:
+            ref = (
+                f"{parsed.scheme}://{parsed.netloc}/"
+                if parsed.netloc
+                else f"{base_url}/"
+            )
+            proxied = build_proxy_url(proxy_base_url, hls_url, ref)
+            if not any(s["url"] == proxied for s in found_streams):
+              found_streams.append({
+                  "name": f"AnimeAV1\n{host_label}",
+                  "title": f"{page_title}{ep_tag} • AnimeAV1 (HLS Proxy)",
+                  "url": proxied,
+                  "behaviorHints": {"notWebReady": False},
+              })
 
     if found_streams:
       break
