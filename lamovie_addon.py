@@ -153,7 +153,7 @@ def build_proxy_url(base_url: str, target_url: str, referer: str) -> str:
 def root():
   return {
       "status": "ok",
-      "version": "3.1.1",
+      "version": "3.1.2",
       "addons": {
           "Todos (independiente)": "/all/manifest.json",
           "LaMovie": "/lamovie/manifest.json",
@@ -169,7 +169,7 @@ def root():
 def make_manifest(addon_id: str, name: str, description: str):
   return {
       "id": addon_id,
-      "version": "3.1.1",
+      "version": "3.1.2",
       "name": name,
       "description": description,
       "resources": ["stream"],
@@ -274,10 +274,7 @@ def manifest_all():
   return make_manifest(
       "org.carol.all",
       "Latino All-in-One",
-      (
-          "LaMovie, Hackstore.mx, Hackstore.is, DoramasFlix, SeriesMetro y"
-          " AnimeAV1"
-      ),
+      "LaMovie, Hackstore.mx, Hackstore.is, DoramasFlix y SeriesMetro",
   )
 
 
@@ -1268,7 +1265,7 @@ async def fetch_seriesmetro_streams(
   return found_streams
 
 
-# ---------------- EXTRACTOR HTML / API (ANIMEAV1) ----------------
+# ---------------- EXTRACTOR HTML / API (ANIMEAV1 - SOLO ENDPOINT INDIVIDUAL) ----------------
 
 
 async def fetch_animeav1_streams(
@@ -1507,7 +1504,7 @@ async def fetch_animeav1_streams(
   return found_streams
 
 
-# ---------------- ENDPOINT UNIFICADO (SIN BLOQUEO POR FUENTES LENTAS) ----------------
+# ---------------- ENDPOINT UNIFICADO (SIN ANIMEAV1) ----------------
 
 
 @app.get("/all/stream/{content_type}/{content_id}.json")
@@ -1581,19 +1578,6 @@ async def stream_all(request: Request, content_type: str, content_id: str):
         ),
         run_with_limit(
             fetch_seriesmetro_streams(
-                client,
-                content_type,
-                title,
-                year,
-                queries,
-                season,
-                episode,
-                proxy_base_url,
-            ),
-            9.0,
-        ),
-        run_with_limit(
-            fetch_animeav1_streams(
                 client,
                 content_type,
                 title,
